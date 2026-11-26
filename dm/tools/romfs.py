@@ -207,8 +207,18 @@ def isfile(path):
     except OSError: return False
 
 
+def _posix(path):
+    if _os.name != 'nt': return path
+    if isinstance(path, bytes): return path if path.startswith(b'\\\\?\\') else path.replace(b'\\', b'/')
+    if isinstance(path, str): return path if path.startswith('\\\\?\\') else path.replace('\\', '/')
+    return path
+
+
+def _posix_op(fn): return staticmethod(lambda *a, **kw: _posix(fn(*a, **kw)))
+
+
 class _Entry:   # an image entry as the scan that listed it found it: its type, size and inode come from that image's index, not from the path resolved again
-    def __init__(self, parent, name, image, k): self.name, self.path, self._image, self._k = name, _os.path.join(parent, name), image, k
+    def __init__(self, parent, name, image, k): self.name, self.path, self._image, self._k = name, _posix(_os.path.join(parent, name)), image, k
     def stat(self, **kwargs): return _entry_stat(self._image, self._k)
     def is_dir(self, **kwargs): return not self._image.entry(self._k)[4]
     def is_file(self, **kwargs): return bool(self._image.entry(self._k)[4])
@@ -235,7 +245,9 @@ def scandir(path):
 
 def walk(top, topdown=True, onerror=None, followlinks=False):
     if not _resolve(top):
-        yield from _os.walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks); return
+        for dp, dirs, files in _os.walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks):
+            yield _posix(dp), dirs, files
+        return
     def visit(path):
         try:
             dirs, files = [], []
@@ -244,10 +256,10 @@ def walk(top, topdown=True, onerror=None, followlinks=False):
         except OSError as error:
             if onerror: onerror(error)
             return
-        if topdown: yield str(path), dirs, files
-        for name in dirs: yield from visit(_os.path.join(path, name))
-        if not topdown: yield str(path), dirs, files
-    yield from visit(top)
+        if topdown: yield _posix(str(path)), dirs, files
+        for name in dirs: yield from visit(_posix(_os.path.join(path, name)))
+        if not topdown: yield _posix(str(path)), dirs, files
+    yield from visit(_posix(str(top)))
 
 
 class Path(type(_Path())):
@@ -280,9 +292,18 @@ class Path(type(_Path())):
 class _PathOps:
     exists = staticmethod(exists); isdir = staticmethod(isdir); isfile = staticmethod(isfile)
     getsize = staticmethod(lambda path: stat(path).st_size)
+    sep = '/'
+    join = _posix_op(_os.path.join)
+    relpath = _posix_op(_os.path.relpath)
+    normpath = _posix_op(_os.path.normpath)
+    abspath = _posix_op(_os.path.abspath)
+    dirname = _posix_op(_os.path.dirname)
+    realpath = _posix_op(_os.path.realpath)
+    commonpath = _posix_op(_os.path.commonpath)
     def __getattr__(self, name): return getattr(_os.path, name)
 class _OS:
     path = _PathOps()
+    sep = '/'
     stat = staticmethod(stat); scandir = staticmethod(scandir); walk = staticmethod(walk)
     @staticmethod
     def listdir(path):

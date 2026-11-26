@@ -7,7 +7,7 @@
 #   actool / sips / plutil   -> Pillow PNG icons (CFBundleIcons) + Python plistlib
 #   codesign --entitlements  -> win/macho_sign.py (ad-hoc Mach-O signature with XML + DER entitlements)
 #   make host_msl + dmhost   -> dm/gfx/tools/host_msl.py + dm/host/Makefile source rules (host, gfx, libvpx, dav1d)
-import concurrent.futures as cf, hashlib, json, os, plistlib, re, shutil, subprocess, sys, time
+import concurrent.futures as cf, hashlib, json, os, plistlib, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 WIN = Path(__file__).resolve().parent
@@ -208,18 +208,22 @@ def compat_rt_needed(clang):
 
 def link(clang, sdk, objs, fws, embed_flags, out, sign_adhoc=True):
     target = f'arm64-apple-ios{tc.setting("ios_deployment", tc.IOS_DEPLOYMENT)}'
-    args = [
-        str(clang), '-target', target, '-isysroot', str(sdk), '-fuse-ld=lld', '-fobjc-arc',
-        *(['-Wl,-adhoc_codesign'] if sign_adhoc else []),
-        '-o', str(out), *map(str, objs),
-        '-Wl,-rpath,@executable_path/Frameworks', '-lobjc', '-lz',
-        *[x for f in fws for x in ('-framework', f)], *embed_flags,
-    ]
     rt = compat_rt_needed(clang)
-    if rt: args.append(str(rt))
-    t(f'link: {len(objs)} objects, {len(fws)} frameworks (ld64.lld)')
-    r = subprocess.run(args, capture_output=True, text=True)
-    if r.returncode: print(r.stderr[-6000:], file=sys.stderr); die('link failed')
+    # Pass object paths via ld64.lld -filelist so deep game folders (270+ .o files) stay well under Windows' 32 KB CreateProcess limit.
+    with tempfile.TemporaryDirectory() as td:
+        fl = Path(td) / 'objs.filelist'
+        fl.write_text('\n'.join(map(str, objs)) + '\n', encoding='utf-8', newline='\n')
+        args = [
+            str(clang), '-target', target, '-isysroot', str(sdk), '-fuse-ld=lld', '-fobjc-arc',
+            *(['-Wl,-adhoc_codesign'] if sign_adhoc else []),
+            '-o', str(out), '-Xlinker', '-filelist', '-Xlinker', str(fl),
+            '-Wl,-rpath,@executable_path/Frameworks', '-lobjc', '-lz',
+            *[x for f in fws for x in ('-framework', f)], *embed_flags,
+        ]
+        if rt: args.append(str(rt))
+        t(f'link: {len(objs)} objects, {len(fws)} frameworks (ld64.lld)')
+        r = subprocess.run(args, capture_output=True, text=True)
+        if r.returncode: print(r.stderr[-6000:], file=sys.stderr); die('link failed')
 
 
 # ---- bundle metadata ----

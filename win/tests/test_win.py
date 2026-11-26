@@ -166,5 +166,47 @@ class ProcGroupWin(unittest.TestCase):
             if g.p.poll() is None: g.p.kill(); g.p.wait()
 
 
+class RomfsPosix(unittest.TestCase):
+    def test_romfs_os_uses_posix_separators(self):
+        sys.path.insert(0, str(REPO / 'dm/tools'))
+        import romfs
+        with tempfile.TemporaryDirectory() as d:
+            sub = Path(d) / 'Effect'
+            sub.mkdir()
+            f = sub / 'AncientBall.sesetlist'
+            f.write_bytes(b'x')
+            (Path(d) / 'Effect0').mkdir()
+            (Path(d) / 'Effect0' / 'Other.bin').write_bytes(b'y')
+            walked = sorted((romfs.os.path.join(dp, fn), romfs.os.path.relpath(romfs.os.path.join(dp, fn), d))
+                            for dp, _, fs in romfs.os.walk(d) for fn in fs)
+            self.assertEqual([r for _, r in walked], ['Effect/AncientBall.sesetlist', 'Effect0/Other.bin'])
+            self.assertTrue(all('\\' not in p and '\\' not in r for p, r in walked))
+            self.assertEqual(romfs.os.sep, '/')
+            self.assertEqual(romfs.os.path.normpath('../../../Game/Shaders/Test.uexp'), '../../../Game/Shaders/Test.uexp')
+            self.assertEqual(romfs.os.path.join(romfs.os.path.dirname('a/b/c'), 'd'), 'a/b/d')
+
+
+class LinkFilelist(unittest.TestCase):
+    def test_link_uses_filelist_for_many_objects(self):
+        seen = {}
+        orig_run = build_app.subprocess.run
+        orig_rt = build_app.compat_rt_needed
+        def fake_run(args, **kw):
+            seen['args'] = list(args)
+            i = args.index('-filelist')
+            seen['filelist'] = Path(args[i + 2]).read_text(encoding='utf-8').splitlines()
+            return subprocess.CompletedProcess(args, 0, '', '')
+        build_app.subprocess.run = fake_run
+        build_app.compat_rt_needed = lambda _: None
+        try:
+            objs = [Path(f'C:/Users/Test/Very Long Game Folder Name/build/obj/file_{i:03d}.o') for i in range(300)]
+            build_app.link(Path('clang'), Path('sdk'), objs, ['Foundation', 'Metal'], ['-Wl,-sectcreate,a,b,c'], Path('DmIOS'))
+        finally:
+            build_app.subprocess.run = orig_run
+            build_app.compat_rt_needed = orig_rt
+        self.assertEqual(seen['filelist'], [str(o) for o in objs])
+        self.assertLess(sum(len(a) + 1 for a in seen['args']), 4096)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
