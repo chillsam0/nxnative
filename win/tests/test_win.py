@@ -208,5 +208,33 @@ class LinkFilelist(unittest.TestCase):
         self.assertLess(sum(len(a) + 1 for a in seen['args']), 4096)
 
 
+class DerivedProfileSymlink(unittest.TestCase):
+    """A shader-only derived profile links the profile's patches.py (scripts/build_ipa_from_nsp.py derive_profile). Windows without Developer Mode refuses the link
+    (WinError 1314), which stopped Breath of the Wild's build after the rewrite; the file is left out there instead, never copied (a copy claims the same builds twice)"""
+    CHILD = r'''
+import importlib.util, sys, tempfile
+from pathlib import Path
+repo = Path(sys.argv[1]); sys.path.insert(0, str(repo / 'dm/games')); import game
+spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', repo / 'scripts/build_ipa_from_nsp.py')
+up = importlib.util.module_from_spec(spec); sys.modules['build_ipa_from_nsp'] = up; spec.loader.exec_module(up)
+sys.path.insert(0, str(repo / 'dm/tools')); import nacp, profile_guess; up.nacp, up.pg = nacp, profile_guess   # main() imports these before any step
+def refuse(self, target, target_is_directory=False): raise OSError(1314, 'A required privilege is not held by the client')
+Path.symlink_to = refuse
+with tempfile.TemporaryDirectory() as d:
+    root = Path(d); src = root / 'repo' / '0100000000AB0000'; src.mkdir(parents=True)
+    (src / 'game.tsv').write_text('title_id\t0100000000AB0000\nname\tTest\nmodules\tmain\n', encoding='utf-8')
+    (src / 'patches.py').write_text('CUTS = {}\n', encoding='utf-8'); (src / 'README.md').write_text('note\n', encoding='utf-8')
+    ver = root / 'v0'; ver.mkdir(); out = root / 'work' / 'profile' / '0100000000AB0000'
+    up.derive_profile(game.Game(src), out, 'v0', ver, ['main'], shader_only=True)
+    print('files', sorted(p.name for p in out.iterdir()))
+'''
+
+    @unittest.skipUnless(os.name == 'nt', 'symlink privilege fallback is Windows-only')
+    def test_shader_only_profile_without_symlink_privilege(self):
+        env = dict(os.environ, PYTHONPATH=str(WIN / 'pyshim'), PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+        r = subprocess.run([sys.executable, '-c', self.CHILD, str(REPO)], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertIn("files ['README.md', 'game.tsv']", r.stdout, r.stderr[-2000:])
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

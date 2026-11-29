@@ -1272,7 +1272,13 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
             if p.name != 'game.tsv' and not keep(p): rmtree(p)
         for p in src:
             # Registered cuts stay the same file: patch_nso.py deduplicates real paths, so an external profile must not register copied claims for the same builds.
-            if shader_only and p.name == 'patches.py': (pdir / p.name).symlink_to(p.resolve())
+            if shader_only and p.name == 'patches.py':
+                try: (pdir / p.name).symlink_to(p.resolve())
+                except OSError:
+                    # Windows without Developer Mode or admin cannot make symlinks (WinError 1314). The link only names the repository's file again, which patch_nso.py and
+                    # patch_files drop by real path, and the repository's profile is the one MATCH_* rules are taken from: leaving it out loads the same claims once.
+                    # A copy would claim the same builds twice (patch_nso.py stops on that). frame_step_builds reads a missing file as no table.
+                    if os.name != 'nt': raise
             else: shutil.copyfile(p, pdir / p.name)
         kf.write_text(f'{key}\n'); skf.write_text(f'{skey}\n')
     why = 'no folder yet' if not (pdir / 'game.tsv').is_file() else 'game.tsv changed since' if not game_kept() else None
