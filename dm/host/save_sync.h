@@ -1,6 +1,6 @@
 // Saves through a cloud folder (iCloud Drive), so the Mac app and the iPhone app of one game play on from the same save. Off unless DM_SAVE_SYNC names the folder
 // (each app's launcher sets the folder the player chose in its Cloud saves: dm/mac/launcher.c from the Mac settings window, CloudSaves.m on the iPhone; "icloud" is iCloud Drive/nxnative Saves).
-// The folder holds one file per game, <folder>/<title ID>/save.dmsync (a folder named after the title ID is taken as the game's own): the committed save (DM_SAVE and DM_SAVE_device) packed into one file. iCloud replaces a file as a
+// The folder holds one file per game, <folder>/<title ID>/save.dmsync (a folder named after the title ID is taken as the game's own): the committed save (DM_SAVE, DM_SAVE_device, and any DM_SAVE.size / DM_SAVE_device.size capacity records) packed into one file. iCloud replaces a file as a
 // whole but syncs a folder file by file, and a save that is half one device's and half the other's is worse than either.
 // When: the cloud's copy comes in at the game's first save mount (hle_fs.c, before the work directory is cloned from the committed save); the committed save goes out a few
 // seconds after a Commit, on a thread of its own (the game never waits), when the iPhone app goes to the background, and from the Mac launcher once the host has exited.
@@ -32,8 +32,9 @@ typedef struct {
 int ss_scan(const char *save, ss_meta *m);
 // Packs the save into one file. 0 on success; m receives what was packed
 int ss_pack(const char *save, const char *title, const char *out, ss_meta *m);
-// Reads a packed save and checks all of it (the header, every entry, the hash, the end marker); with `into`, unpacks it there as into/save and into/save_device.
-// 0 on success; a damaged or cut-off file, or a path that leaves the save, fails
+// Reads a packed save and checks all of it (the header, every entry, the hash, the end marker); with `into`, unpacks it there as into/save, into/save_device, and any into/save.size / into/save_device.size.
+// SS_READ_OK (0): verified; SS_READ_MALFORMED (1): confirmed damaged/truncated/invalid content; SS_READ_UNAVAILABLE (-1): could not be verified (I/O, allocation, extraction or unknown format version, with errno set)
+enum { SS_READ_UNAVAILABLE = -1, SS_READ_OK = 0, SS_READ_MALFORMED = 1 };
 int ss_read(const char *bundle, const char *into, ss_meta *m);
 typedef enum { SS_KEEP, SS_PULL, SS_PUSH, SS_ASK } ss_way;
 // Which way, from the three hashes ("" for none: no save here, no sync yet, nothing in the cloud). *both = both changed: then SS_ASK when a front end asks the
@@ -43,12 +44,12 @@ ss_way ss_decide(const char *local, const char *base, const char *remote, int64_
 
 // ---- what a front end asks the player with (docs/frontends.md, The cloud saves folder) ----
 // Before the start, the two saves as the game's first mount will compare them, in one line of key=value pairs (no newline):
-//   sync=<0 off | 1 on> cloud=<1 read | 0 no save there (or a damaged file, which the mount replaces) | -1 not read within wait_ms>
+//   sync=<0 off | 1 on> cloud=<1 read | 0 no save there (or a confirmed damaged file, which the mount replaces) | -1 not read or could not be verified>
 //   local=<hash|-> saved=<secs> files=<n> size=<bytes> chash=<hash|-> csaved=<secs> cfiles=<n> csize=<bytes> cdevice=<model, e.g. iPhone17,1|-> sametitle=<0|1> conflict=<0|1> pull=<0|1>
 // pull = a pull of the cloud's save did not finish (<save>.pull): what is in place may be half the cloud's, so conflict is 0; the start's mount puts this device's save back first
 // conflict = both changed since the last sync (or this device has never synced and both have a save): the case the front end shows both saves for and answers with
 // (with cloud=0: the cloud shows no save though this device synced one there; the front end asks before this device's is sent, answering local:none)
-// DM_SAVE_SYNC_CHOICE=local:<chash> (local:none with no cloud save) or cloud:<chash>, both naming the cloud's save the player chose against; with no conflict it passes `ask`, and with cloud=-1 `offline` (the mount does not wait again).
+// DM_SAVE_SYNC_CHOICE=local:<chash> (local:none with no cloud save) or cloud:<chash>, both naming the cloud's save the player chose against; with no conflict it passes `ask`, and with cloud=-1 (or Play Without Sending) `offline` (the mount does not wait for or send to the cloud this session).
 // `save` is the committed save folder (DM_SAVE), `title` the title ID, `folder` the cloud folder as DM_SAVE_SYNC would name it (NULL: DM_SAVE_SYNC itself), and
 // `wait_ms` how long the cloud's file may take to come (<= 0: as long as the mount waits). Blocks that long at most: call it off the main thread.
 // 0 on success, -1 when the arguments do not fit or this device's save cannot be read

@@ -46,6 +46,13 @@
 - **Fix:** `profile_derivation_reason` treats committed shader tables as covering `shader_versions` plus any additional registered builds explicitly verified in `shader_covers` (Hades II `v655360`, FIFA 23 `v196608`); any other registered build derives its own shader tables even when `shader_versions` is present (and avoids extracting `shader_versions` unnecessarily). `report_profile_status` compares `pkg_ver`'s module build IDs (ignoring `display`) against `reg.builds().get(pkg_ver)` and reports registered builds without `[RED]`, while mismatched, mixed, or unregistered modules stay red. `dm/tools/tests/test_nsp_registered_update.py` covers all cases.
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) 1.8.0 (`v917504`, 11,601 shaders vs `v0`'s 11,558; PR #2621) and existing multi-build profiles such as [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md) when packed without all `shader_versions`.
 
+### An update's prewarm capture reports missing shaders
+
+- **Symptom:** `merge_prewarm_seeds.py` reports `profile package v0` and `missing shader` for rows captured on an update. A capture with only duplicates and missing shaders can disappear from the local inbox.
+- **Cause:** the importer checked every capture against the repository profile's shader map. Its cleanup treated a key absent from that map as missing from the capture's version. Separately, once `shader_map.tsv` was no longer committed in `dm/games/`, falling back to format-only validation when no shader map was found allowed cross-game `pso_user.tsv` uploads (e.g., from shared-directory launchers) to pollute `pso_manifest.tsv.gz`.
+- **Fix:** resolve the capture's version against shader coverage in local build profiles (`--games-dir`, `REGRESS_GAMES`, `DM_GAMES_DIR`). Reject unfiltered captures (require `# prewarm-filtered-v1` produced by `PrewarmUpload.swift` against the app's bundled `dm/shader_map.tsv`); validate against available local shader maps when present, and when no local map is available allow `# prewarm-filtered-v1` captures with pipeline format validation and Switch 1 `M`-row rejection. Keep the capture if any rows remain unresolved. `--prune` cleans existing manifests against local shader maps. [Prewarm import usage](../development.md#prewarm-lists)
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#180) (update map mismatch) and [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (cross-game manifest contamination).
+
 ### A NUP or a dump of a game with no profile stops before the survey
 
 - **Symptom:** `[RED] a NUP packs only a game with a profile, and <title ID> has none: the survey that makes a provisional profile reads NSPs`, or the same line for a dump folder ([issue #1265](https://github.com/seedds/nxnative/issues/1265)). A folder holding `exefs/` and `romfs/` directly, or only `updates/<version>/`, was not taken for a dump at all: the script asks for `prod.keys`, then stops with `no NSP with a readable title ID`.
@@ -89,6 +96,14 @@
 - **Cause:** the SDK version pattern did not take the variant the Switch 2's SDKs name (`NintendoSdk_nnSdk-Generic_21_4_4`), and `guess` had one pool, a 4 GB Switch's.
 - **Fix:** the pattern takes the variant, and an `sdk` built for the Switch 2 (`spec: Ounce`, as `dm_sdk_ounce` reads it) gets the 9 GB pool every Switch 2 profile has. Open: only the pool changes; a game with system resource keeps the 5 GB block (Star Fox's profile has 21 GB with a 16 GB alias region), so a provisional profile may still not fit and needs the bring-up.
 - **Found on:** Star Fox and Kirby Air Riders (`040077201BE50000`; no profile), read from their NUP and extraction; first reported with [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md).
+
+### Extracted Control NCA metadata for dump folders
+
+- **Symptom:** a game built from a dump folder is labelled after the folder (such as `dump`), has display version `?`, no supported language list and no app icon, even when the dump holds an extracted Control NCA (`control/control.nacp`, `control/icon_<Language>.dat`), or an Ounce (`0400`) program picks the Switch 1 `control/` identity instead of its `control/Acd_1/` Switch 2 Edition identity.
+- **Cause:** `pack_dump.py` and `survey_dump` ignored extracted Control NCA directories and never mapped them to `control.nacp` and `icon.jpg` beside `ExeFS` and `RomFS.img` as `nx_extract` does for NSPs, and `build_ipa_from_nsp.py` read `app_name` only from `base / 'control.nacp'`.
+- **Fix:** `pack_dump.copy_control` maps the selected version folder's `control/control.nacp` and localized `control/icon_<Language>.dat` (in `nacp.LANGUAGES` order—American English, British English, Japanese, …—matching `nx_extract`, with sorted `icon_*.dat` as catch-all) into `out/control.nacp` and `out/icon.jpg`, falling back to loose `control.nacp` / `icon.jpg` in that same version folder. When the version's `exefs/main.npdm` is an Ounce (`0400`) program and `control/Acd_1/` is present, `control/Acd_1/` is preferred over `control/`. Missing or moved sources remove stale outputs; nothing walks above the chosen version directory. Both `pack_version` and `survey_dump` call `copy_control`, and `build_ipa_from_nsp.py` prefers `game / 'control.nacp'` over `base / 'control.nacp'` for `app_name`. Note: `pack_dump.scan` still requires program index 0 (`app & 0xFFF == 0`), so multi-program / Program 1 folder dumps remain separate work.
+- **Check:** `dm/tools/tests/test_nsp_dump.py` covers Switch 1 vs Ounce `Acd_1` selection, `nacp.LANGUAGES` icon priority (`BritishEnglish` over `BrazilianPortuguese`), partial `Acd_1` fallback, loose fallback, stale removal without parent-folder fallback, read-only overwrite, real `0x4000`-byte NACP parsing through `pack_version`/`survey_dump`, and update-over-base `app_name` selection.
+- **Found on:** [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](../../dm/games/040015100B514001/README.md) (`040015100B514001`, v327680; [PR #1562](https://github.com/seedds/nxnative/pull/1562)), where `control/` held the Switch 1 title and `control/Acd_1/` held the Switch 2 Edition title and icon.
 
 ## Build tools
 
@@ -170,6 +185,13 @@
 - **Fix:** `dmsh_build.py` now flushes the final count of `cache check` and `compiling`, flushes immediately on every step change, reports `compiling mesh libraries` across `_mesh`, passes an `on_progress` callback through `publish_library` to `shader_lib.write` for `writing the library image` (or `writing the Mac library image` and `writing the iOS library image` on dual-image builds, with file counts and bytes written), and reports `c1 guard` and `uniform read extents` before unlinking `DMSH_PROGRESS` at exit. `ShaderWatch` reads `step`, counts, unit and formatted bytes directly from `DMSH_PROGRESS`.
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) v131072 on an M3 Max ([PR #2684](https://github.com/seedds/nxnative/pull/2684)). Checked in `dm/tools/tests/test_shader_lib.py` (`test_write_reports_progress`), `dm/tools/tests/test_nsp_mac.py` (`test_shader_watch_follows_all_phases`) and `dm/tools/tests/test_shader_toolchain_cache.py` (`BuildProgress`).
 
+### A comma in the build path stops the shader split
+
+- **Symptom:** `shader_split.py` stops with `FileNotFoundError` naming only the part of the NSP folder before a comma.
+- **Cause:** the NSP script joined the RomFS, ExeFS and DLC paths with commas, and the splitter used the same character to separate the paths for each game version.
+- **Fix:** the NSP script sends each path list as a JSON array. The direct splitter CLI still accepts its original comma-separated arguments. A synthetic base, update and DLC under a path with a comma verify that all three shader sources reach the split.
+- **Found on:** [Pokémon: Let's Go, Pikachu!](../../dm/games/010003F003A34000/README.md#found-on-this-game) 1.0.2 (`010003F003A34000`).
+
 ### The split shader tables differ from a game profile's
 
 - **Symptom:** the shader split stops with `the split shader tables differ from game profile <id>'s`, on the game version the profile registers.
@@ -193,6 +215,13 @@
 - **Cause:** the CC4 reader handled stored members and OODL chunks. DFLT uses the same 12-byte chunk header with little-endian stored and decoded lengths. Each compressed chunk in the tested DLC holds one final DEFLATE block. The type bits are 0 for dynamic Huffman and 1 for fixed Huffman. Standard DEFLATE expects 2 for dynamic Huffman.
 - **Fix:** interpret the DFLT block type before decoding with zlib. Require the decoder to consume the whole chunk and produce exactly its declared length within the indexed member size.
 - **Found on:** [LEGO Star Wars: The Skywalker Saga](../../dm/games/010042D00D900000/README.md) 1.10.0. All 551 compressed chunks from 83 shader members in 15 DLC archives decode. The full split adds 984 shader keys to the 98,315 from the updated game and reports no unreadable files.
+
+### TT Games / Double Eleven .DATNX gameplay shaders are missing
+
+- **Symptom:** a provisional build of LEGO Harry Potter Collection renders the launcher and UI/HUD, but 3D characters and environments are invisible in gameplay with hundreds of `[RED] shader <key> is not in the shader map` lines (only 385 shaders extracted from the NROs and `launcher.pkdswitch`).
+- **Cause:** both games store their gameplay shaders inside hash-indexed `.DATNX` archives (`harry1_dll/HARRY1.DATNX`, `HARRY1B.DATNX`, `harry2_dll/HARRY2.DATNX`, `HARRY2B.DATNX`), which `shader_split.py` did not read. A `.DATNX` archive has a 16-byte `<QQ` header (`index_offset`, `index_size`), an `<iI` index header (`version == -1`, `resource_count`), `resource_count × 24 B` records (`<QIIII`: `offset`, `marker == 0x12345678`, `stored_size`, `decoded_size`, `flags`), and `resource_count × 4 B` trailing hashes. Flags are `0x00000000` (uncompressed, `stored_size == decoded_size`) or `0x04040404` (zlib-wrapped LZHAM stream with `dict_size_log2 = 15`, Adler-32 verified, default table update rate; includes valid 7-byte streams with `decoded_size == 0`). Because the index carries hashes rather than file names, every member must be decoded and probed without mistaking accidental `CTL_MAGIC` bytes in ordinary assets for malformed shader records.
+- **Fix:** `dm/gfx/tools/datnx.py` validates and reads `.DATNX` indices and members; `dm/gfx/tools/lzham.py` compiles a cached shared library on demand from the vendored Public Domain `lzhamdecomp` sources (`dm/third_party/lzham/` and `dm/gfx/tools/lzham_api.cpp`) so no external `pylzham` install is needed. `shader_split.py` batches `.DATNX` members across workers (`datnx_jobs`, `datnx_shaders`) and scans each decoded resource with `ttdat_programs(..., strict=False)` (requiring a valid Maxwell `EXIT` scheduling stream for headerless compute candidates while keeping strict validation for CC4 `.nnx_shaders` files). `dm/tools/tool_inputs.py` tracks the LZHAM C++ sources in `shader_split_files`. `dm/tools/tests/test_split_datnx.py` covers upstream LZHAM streams (empty, shader, multi-window), error cases, `.DATNX` layout validation, probe mode, and splitter integration.
+- **Found on:** LEGO Harry Potter Collection (`010052A00B5D2000`, v1.0.2 / `v131072`, no profile; [issue #3382](https://github.com/seedds/nxnative/issues/3382)): reporter's metadata inspection and local test extracted 7,294 shaders (1,469 unique from `harry1_dll`, 5,440 from `harry2_dll`, recovering all 213 captured missing gameplay keys with `shaders 7294: ok 7294`) and reached visible, playable opening gameplay in both Years 1–4 and Years 5–7 on an M3 Pro. Retest on this self-contained implementation pending reporter confirmation.
 
 ### The shader package and the shader map come from different splits
 
@@ -303,6 +332,15 @@
 - **Found on:** [Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md#found-on-this-game), while profiling the shader split.
 - **Check:** `test_split_magics.py` splits an image with a renamed zip, an eight-byte EA signature and concatenated zstd frames with an empty `PATH`. `test_easf.py` covers EA's version keys and DLC routing.
 
+### The shader split takes over a minute on a RomFS of Yaz0 files
+
+- **Symptom:** the NSP script's `shader split` step takes 76 to 79 s for Breath of the Wild on an M5 Pro, every core busy (about 980 s of CPU).
+- **Cause:** 31,304 of the RomFS's 41,062 files are Yaz0 (8.0 GB stored, 15.7 GB decoded), and `yaz0()` decoded them one item at a time in Python, about 34 MB/s a core: 911 of the workers' 1,051 CPU seconds. Four in five items are literals, so the time went to interpreter steps, not to copies.
+- **Fix:** once 0x1000 bytes are out, `yaz0()` goes through whole groups in batches, as many as can neither read past the stream nor pass the size in its header. A 256-entry table gives each group header's literal runs, so a run is one slice and a `0xff` group one 8-byte slice; another gives a back-reference's length and distance from its first byte. The start, the end and a damaged stream still go item by item, so the output and both `[RED]` messages stay the same.
+- **Measurement:** the [original PR](https://github.com/seedds/nxnative/pull/3295) measured against `002724b8` on an 18-core M5 Pro, Python 3.13, `J=18`, three cold scratch splits each: 75.7 to 78.8 s (961 to 987 s CPU) became 41.2 to 44.0 s (521 to 527 s CPU). On one core, 330 of the game's Yaz0 files (304 MB decoded) went from 34.5 to 71.4 MB/s. The package and all six tables were byte-identical in every run.
+- **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#found-on-this-game), while profiling the shader split.
+- **Check:** `test_split_yaz0.py` keeps the old decoder as the reference and compares `yaz0()` with it on 7,259 generated streams (random, every length at short distances, sizes ending inside a group or a copy, every truncation, back-references before the start), as bytes, bytearray and memoryview.
+
 ## Diagnostic reports
 
 ### A large log can retain key material after redaction
@@ -311,6 +349,13 @@
 - **Cause:** `read_text` kept fixed byte windows before `redact` matched key lines. The first window could end partway through a value, below the matcher’s 32-hex-digit threshold; the last could start after the key name. Neither fragment was recognized as a key line. Whitespace before a detached value can also keep it inside the bundle’s final byte cap.
 - **Fix:** keep only complete lines at the two read boundaries before redaction, using the byte before the tail to distinguish a complete first line from a fragment. The omitted-byte count includes the discarded fragments; reading stays bounded. Files within the limit and a complete final line without a newline are unchanged.
 - **Found on:** synthetic logs in `dm/tools/tests/test_bug_report.py`, including a key value surviving in the final zip on the old code. No game files or real keys are needed; this is a diagnostic collector finding, not a game-runtime failure.
+
+### A bug report for an NSP folder left out the Mac app packed there
+
+- **Symptom:** `scripts/bug_report.py <NSP folder>` (or its `<title ID>_build`, or `<title ID>`) writes `unknown (not recorded by the build)` (or `target`) under both "nxnative commit" and "Shader chain version" in `report.md`, although the run log records `[dm] build: commit …, shader chain …` or the Mac app the NSP script packed into that folder records both (`DMCommit`, `DMChain`); given the `.app` itself, the script names them, while data-bundle Mac apps also omitted `Contents/Resources/msl/b-<chain>.img` from the shader folder list.
+- **Cause:** `collect` read `DMCommit`/`DMChain` only from an explicit `.app` target's `Info.plist`: it neither parsed the host's startup `build:` line from the collected run log (`dm/host/main.c`) nor checked the `<game name>.app` that `build_ipa_from_nsp.py --platform mac-app` writes directly into the NSP folder. Separately, `shader_dirs` skipped every symlink, which excluded data-bundle Mac apps' `Contents/Resources/msl` link into `Contents/PlugIns/ShaderLibraries.bundle`.
+- **Fix:** for non-`.app` targets, `collect` first reads `[dm] build: commit …, shader chain …` from the collected run log (`--ios-log` when given, never mixing Mac logs or a sibling Mac app into an iPhone report; otherwise the Mac app log, falling back to `.prev.log` only when `.log` is absent). When no run log has a `build:` line for an NSP folder (and `--ios-log` is not given), `resolve` lists the apps directly in the NSP folder whose `DMTitleID` matches the build's title ID, and with exactly one, `collect` takes its `DMCommit` and `DMChain` (or its sole `b-<chain>` library, stripping `.img`), names the app beside each value, lists its library before the build's shader folders, and keeps the build's logs. With none or several, both stay unknown and the report's file list says why: a folder never guesses which app ran. Only the stamps are taken: the name, version, settings and `env.txt` of a sibling app stay out, and "How it was built and run" is left to fill in. `shader_dirs` follows a `Contents/Resources/msl` symlink only when it resolves inside the `.app` bundle.
+- **Found on:** the NSP folder of [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md): commit and chain unknown before; after, `786715256f37` and `ded41f8d62ed` from its app, the values the same script reports for the app, with the same 18 files in the zip. `dm/tools/tests/test_bug_report.py` covers one app, two apps, an app of another title, runtime Mac and iPhone startup logs, and data-bundle `msl` symlinks.
 
 ## IPA archives
 
@@ -327,6 +372,13 @@
 - **Cause:** `pack_ipa.py` wrote the uncompressed size collected before reading. Its streaming check compared the output size only for stored files, so a compressible file that grew or shrank still published an archive with the old size.
 - **Fix:** count uncompressed bytes as they are read and compare them with the listed size before completing either streamed method. A mismatch stops the pack and removes the partial archive, preserving the previous IPA and its reuse index. Regression tests cover growth and shrinkage with both deflate and store.
 - **Found on:** synthetic IPA inputs while reviewing [PR #279](https://github.com/seedds/nxnative/pull/279); no game files required.
+
+### An empty icon file gives the app a blank icon and the log names it as the icon
+
+- **Symptom:** the build logs `app icon: <file>` and succeeds, but the app's home-screen icon is blank.
+- **Cause:** `build_ipa.sh` scales the icon (`DM_ICON`, `--icon` / `--fallback-icon` in the NSP script, or the extracted `icon.jpg`) to the asset catalog's `icon.png` with `sips`. `sips` skips an empty file with `Warning: … not a valid file - skipping`, exits 0 and writes nothing, so the catalog named a PNG that does not exist and `DM_APPICON` was set. `actool` then compiles that catalog with exit 0 and no message, and its partial Info.plist has no icon keys. A text file named `.jpg` or `.png` and an unreadable file already stopped the build (`sips` exits 13), naming the file.
+- **Fix:** `build_ipa.sh` also checks that the PNG was written and is not empty, and in every case stops with `the icon <file> is not an image sips can read (empty, unreadable or not an image): give a JPEG or PNG`. `dm/ios/tests/test_app_icon.py` runs the icon step alone: an image becomes a 1024x1024 icon, no file leaves the icon blank, an empty file or a text file named `.jpg` / `.png` stops naming the file.
+- **Found on:** reading the icon step; reproduced with a zero-byte `DM_ICON` (and `actool` run on the resulting catalog), no game files required. Applies to every game's iPhone build.
 
 ## RomFS images
 
@@ -447,6 +499,17 @@
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game).
 - **Check:** `test_shader_cache.py` (`Generations`: copying on read, newest generation first, other chains' shaders never hit, dropping older files with the other target kept, a folder as the read-only cache), `test_nsp_mac.py` (`test_older_compile_caches_go_with_a_build`).
 
+### The compile cache stored shader artifacts uncompressed
+
+- **Symptom:** even after per-chain generations retire older chains, an active `shader/cache/cas-<chain>.db` still takes tens of gigabytes for large games (e.g. ~2.2 GB for Super Mario Bros. Wonder's Mac chain, ~10–15 GB per Ocarina of Time chain, and ~49–58 GB for a full Pokémon Pokopia build: [issue #1174](https://github.com/seedds/nxnative/issues/1174), [PR #2390](https://github.com/seedds/nxnative/pull/2390)).
+- **Cause:** `shader_cache.py` deduplicated blobs by content hash but stored every `.metal` source, `.json` reflection file, and `.metallib` Metal bitcode as raw SQLite BLOB bytes.
+- **Fix:** `dm/tools/shader_cache.py` stores new compile caches in a v2 table schema, `blob(id, hash, codec, payload)`, encoding blobs of 64 bytes or more inline with standard Zstandard level 1 frames (`compression.zstd` on Python 3.14+, `backports.zstd` earlier; incompressible payloads and environments without Zstd store raw with `codec=0`). Naming the column `payload` instead of v1's `data` ensures older checkouts fail closed with `no such column: b.data` instead of misreading compressed frames as raw libraries. Existing v1 raw caches remain readable and writable in place, and migrate automatically to compressed v2 on the next chain change (older-generation `metallib/` reads and `take()` compress v1 blobs once and copy v2 blobs without re-encoding). In forked builds (`Served`/`Remote`), workers hash, link existing blobs by digest without transferring payload bytes, and run Zstd encode/decode in the worker processes. `prune_shaders()` and `trim()` use stored `length(payload)` without decompressing. Corrupt Zstd frames trigger normal damage recovery in `Store` and are ignored in `_ReadOnly`; a missing Zstd module or unknown codec raises `RuntimeError` without deleting the cache. Library images (`b-<chain>.img`) and `DMSH_CHAIN` are unchanged.
+- **Measured** on an Apple M4 Pro (14 cores, external T7 SSD, controlled A/B against `origin/main` raw v1):
+  - [Cuphead](../../dm/games/0100A5C00D162000/README.md) (3,118 shaders, 157.0 MB `b-<chain>.img`): `cas-<chain>.db` 180.5 → 106.1–107.9 MB (−40.2% to −41.2%); cold 39.15 → 34.43 s (−12.1%), warm 11.81 / 9.78 → 11.65 / 9.59 s, chain-change 21.25 → 21.95 s.
+  - [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md) (76,889 unique blobs, 2.06 GB `b-<chain>.img`): `cas-<chain>.db` 2,239.3 → 859.5 MB (2.61×, −61.6%); chain-change 176.65 → 165.69 s (−6.2%), interleaved warm builds 80.64 / 69.44 → 60.18 / 67.52 s (−25.4% / −2.8%), 8-thread `Store.get` over 35,000 entries (1,050.7 MB raw) 7.57 → 2.20 s (3.44× faster). Both games produced byte-for-byte identical `b-<chain>.img` contents across every phase.
+- **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) and [Ocarina of Time](../../dm/games/0400486024DEC000/README.md) ([issue #1174](https://github.com/seedds/nxnative/issues/1174), [PR #2390](https://github.com/seedds/nxnative/pull/2390)); benchmarked on Cuphead and Super Mario Bros. Wonder.
+- **Check:** `test_shader_cache.py` (`Compression`: inline Zstd and incompressible fallback, fail-closed v2 column check, v1 read/write/migration and zero-reencode v2→v2 copy/take, corrupt Zstd recovery and read-only ignore, missing/unknown codec preservation, forked worker corrupt-Zstd recovery).
+
 ### A partial Mac build creates a database at the cache directory path
 
 - **Symptom:** a fresh `--seen-shaders` build succeeds. A later full build stops with `NotADirectoryError` while removing `shader/cache/b-<chain>.img`.
@@ -562,6 +625,14 @@
 - **Fix:** general, in the split (`merge_keys`): a key found in both the game and a DLC is the game's row, whatever the scan order; otherwise the first copy is kept, and two different copies of one key are still red. The game's rows are then the same with or without any DLC, and the derivation rule stays strict in both directions. The profiles with DLC rows were split again with their DLC: PRAGMATA's 45 shared shaders moved to the game's rows (no other change); Mario + Rabbids Sparks of Hope (7 DLC) and FINAL FANTASY X/X-2 HD Remaster (2) came out the same; Xenoblade Chronicles 2, split here with more DLC than its profile, derived a DLC-only profile with no game row changed. `test_split_dlc_shared` (the merge: the game's copy in either order; fails without the change) and `test_nsp_incremental` `DlcOnlyShaders` (both directions with a shared shader; a profile under the old crediting is refused).
 - **Found on:** [PRAGMATA](../../dm/games/0400C76024710000/README.md) v196608 from a NUP with no DLC, against a profile split with `re_dlc_000.pak`, which holds 45 of the game's shaders ([issue #2439](https://github.com/seedds/nxnative/issues/2439), diagnosed by its reporter and a commenter, both splits checked on their data).
 
+### A generated profile omits the OpenGL library from the app
+
+- **Symptom:** the Mac or iOS build reports that it translated the OpenGL shaders for an NVN game, but the installed app has no supplemental GL library and its OpenGL draws are missing.
+- **Cause:** the packer generates a working profile when the registered profile has no committed NVN shader map. That derivation copied the build and settings but dropped `gl_capture.tsv`. Both packers use the list to decide whether the game needs the GL library alongside its NVN shaders.
+- **Fix:** a shader-only derivation keeps the registered GL capture list. A derivation for another build still starts without it. Refreshing copied files updates or removes the list without discarding the generated NVN shader tables.
+- **Check:** `test_nsp_incremental` covers copying, updating, removing and excluding the list for another build.
+- **Found on:** [NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO 1.1.0](../../dm/games/01003F800CF5C000/README.md), during app packaging.
+
 ### A program of a multi-program game mounts the wrong DLC
 
 - **Symptom:** a program packed alone (`--program N`) or packed with its launcher (the launcher's profile names it in `programs`) mounts another DLC than the one it asks for, or none: the build prints `DLC index 0:` for the application's first DLC, the run reports one index fewer than the build extracted (`aoc: reporting 1 add-on contents {1}` for two DLC), `fs mount dlc:` names the wrong image, and the program can end at start (`nnMain returned`).
@@ -629,6 +700,14 @@
 - **Cause:** the window runs in the launcher's process (`dm/mac/Launcher.swift`). `finish` ordered the window out and stopped `NSApp.run`; then `launcher.c` started the host and blocked in `waitpid`, so the main thread never ran another run-loop pass. A window's order-out is committed only at the end of such a pass, and its default fade-out runs over several passes, so the window never left the screen. With the run loop kept running, the same order-out took effect at once.
 - **Fix:** `finish` sets the window's `animationBehavior` to `.none` before the order-out, and `dm_mac_launcher` calls `CATransaction.flush()` after `run()` returns, before it hands back to `launcher.c`. Neither alone was enough. Check: a copy of the window with a timed Play and a `CGWindowListCopyWindowInfo` probe while the thread then blocks; the window was still listed 2 and 4 s after Play before the fix, and gone 3 times in 3 after it. `test_launcher_storage.py` and `test_nsp_mac_app.py` pass.
 - **Found on:** the Mac app of [Breath of the Wild](../../dm/games/01007EF00011E000/README.md); applies to every Mac app.
+
+### A reused Mac app reports an earlier source commit
+
+- **Symptom:** packing after a checkout-only change reports `reused (inputs unchanged)`, but `Info.plist` still names the earlier `DMCommit`; build-provenance checks reject the app.
+- **Cause:** `pack_app.py` included selected runtime files, options and tools in its reuse key, but not the checkout identity it writes into the bundle. Identical runtime files can belong to different commits, or to clean, dirty and non-Git source states.
+- **Fix:** read source identity once, include it in the reuse key and use that same snapshot for `DMCommit`. An unchanged identity still reuses the complete app. A changed identity repacks and signs the outer bundle through the existing atomic replacement path while reusing unchanged signed data bundles. This does not prove that the source tree stayed unchanged throughout packaging.
+- **Check:** `PackReuse.test_source_identity_invalidates_reuse_and_matches_metadata` calls the real pack entry point with synthetic files and fake external compiler/signing tools. Changed commit, dirty state and missing Git provenance must repack with matching metadata (reusing the signed data bundles); each unchanged state must reuse without compiling or signing. The old key fails this regression.
+- **Found on:** local [Ocarina of Time](../../dm/games/0400486024DEC000/README.md) candidate packaging after a documentation-only commit ([PR #2232](https://github.com/seedds/nxnative/pull/2232)). No game-data or rendering change is needed to reproduce it.
 
 ## External drives
 
@@ -808,6 +887,14 @@
 - **Fix:** a damaged copy is keyed as the same extraction: its RomFS by its files' times (`('stat', …)`, which an extraction writes again; inside `RomFS.img`, the image's) and by `check_formats`' list of damaged files (`RomFS.img.formats`). A build of the same extraction reuses the split and the shaders; a new extraction (a repaired copy, other options: `extraction_key`) or another damage list splits again. The Vulkan and OpenGL steps key a damaged copy by times as well (their `provisional` keying). An undamaged build's key is as before, and damaged and undamaged builds never take each other's split.
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game), v131072 built with `--allow-damaged`, which a contributor kept on after replacing a NUP with three damaged textures ([A damaged file in a NUP or a dump has no hash to fail](#a-damaged-file-in-a-nup-or-a-dump-has-no-hash-to-fail)): the option alone, with no file damaged, took this path. `dm/tools/tests/test_nsp_incremental.py` (`SplitShaders.test_damaged_reuses_only_the_same_extraction`).
 
+### Build anyway stops on an unreadable archive despite matching shader tables
+
+- **Symptom:** a registered game's extraction succeeds with `--allow-damaged`, but shader splitting stops with `file(s) could not be read; the profile's tables hold every file's shaders`, even when every generated shader table matches its registered table.
+- **Cause:** the shader step rejected unreadable archive data before comparing the tables, independently of the explicit extraction override. A corrupt non-shader resource can produce that warning without losing any required shader.
+- **Fix:** allow the explicit override past the unreadable-file guard, retaining the warning and all registered shader-table comparisons. Missing or changed shaders still stop the build, and a normal build still rejects unreadable files. This does not repair corrupted game assets.
+- **Found on:** [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md), 2.2.1: `bf3.ard` failed its NCA integrity check and one zlib stream failed decompression, while all 27,055 shader keys and all generated profile tables matched.
+- **Check:** `test_nsp_incremental.py` covers matching tables, reuse, a mismatched table under the override and refusal without the override.
+
 ### An update's offline HTML pages reported as a damaged NSP
 
 - **Symptom:** the NSP script stops at the offline HTML pages (`logs/extract_html_<version>.log`) with `[RED] the NSP is damaged: <n> files fail the NCA's hash check` and a list under `/html-document/`, although the program extracted cleanly and the NSZ tool verified every NCA of the update.
@@ -855,6 +942,22 @@
 - **Cause:** the base game's HtmlDocument NCA can be sparse too (16 KB, beside the sparse Program NCA). `--html` reads the update's HtmlDocument NCAs, each over a base one when it is a patch, and then every base HtmlDocument NCA on its own; a sparse one read alone fails the hash check while its tables open.
 - **Fix:** `dm/tools/nx_extract/Program.cs` reads no sparse base HtmlDocument NCA on its own (`a sparse HtmlDocument NCA of the base game (… bytes): read only through the update's patch, not alone`), as Horizon mounts it only through its patch.
 - **Found on:** [Minecraft Dungeons II](../../dm/games/0100A7C01B792000/README.md), base v0 with update v131072: the update's patch (`accessible-urls`) and its full legal information NCA are read, the base's legal information NCA too.
+
+### Offline pages of a sparse base game are incomplete without its update patch
+
+- **Symptom:** `nx_extract --html` on a base NSP with no update (or an update that does not patch its sparse Manual NCA) prints `a sparse HtmlDocument NCA of the base game (16384 bytes): read only through the update's patch, not alone`, writes only the non-sparse Manual NCAs (`1 HtmlDocument NCAs`) and exits 0, although the sparse HtmlDocument pages are missing.
+- **Cause:** the sparse-base skip above skipped every sparse base Manual NCA unconditionally without checking whether an update patch actually read through that base NCA. Without an update, or when the update only ships an unrelated full Manual NCA (such as LegalInformation) or patches a different base NCA, nothing supplied the sparse NCA's pages.
+- **Fix:** `dm/tools/nx_extract/Program.cs` (`ExtractHtml`) records the exact base Manual NCAs that an update patch successfully read through (`patched`). A sparse base Manual NCA is skipped only when it is in `patched`; otherwise `--html` removes any partial `html<n>` folders it created, prints `[RED] a sparse HtmlDocument NCA of the base game (… bytes) has no update patch to read it through: its pages are missing; pack the base game with its update NSP`, and stops with exit code 4 (the code a sparse base Program NCA without its update already returns). Non-sparse bases and updates whose patch matches the sparse base read identically to before.
+- **Check:** `dm/tools/tests/test_pfs0_storage.py` (`CheckSparseHtmlExtraction` in `Pfs0StorageTests.cs`) covers base-only sparse extraction (including end-to-end `--html` CLI on a synthetic NSP), an unrelated full update Manual NCA, a patch matching a different base NCA, a failed patch alongside a full update NCA, a second unpatched sparse base, a matching patch (3 directories, exit 0), and a non-sparse base alone.
+- **Found on:** [Minecraft Dungeons II](../../dm/games/0100A7C01B792000/README.md), base v0 without its update ([PR #1769](https://github.com/seedds/nxnative/pull/1769)): base-only extraction previously wrote 14 files in one directory and exited 0, against 29 files in three directories with update v131072.
+
+### An update's manual patch read over the wrong base NCA stops the build
+
+- **Symptom:** with the base game and its update in the folder, the NSP script stops after `extract v<version>` with `[RED] a sparse HtmlDocument NCA of the base game (16384 bytes) has no update patch to read it through` and `nx_extract exit code 4`; `logs/extract_html_v<version>.log` shows `html0: 1 files … a patch of the base game's NCA` before it.
+- **Cause:** the base game has two Manual NCAs, its HtmlDocument (sparse, 16 KB) and its LegalInformation (complete), and the NCA header calls both `Manual`. `--html` read each update patch over the base Manual NCAs by trial, in the package's order, and took the first that read without a hash failure. A patch whose pages all come from the update reads cleanly over either base, so when the package lists the LegalInformation NCA first, the HtmlDocument patch was taken as its patch and the sparse HtmlDocument NCA was left unpatched. Whether a build passed depended on the order of the files in the NSP.
+- **Fix:** `dm/tools/nx_extract/Program.cs` keeps each NCA's content type from its package's content meta (`g_metaType`, filled by `OpenNsp`), and `ExtractHtml` reads a patch only over the base NCAs of its own type (HtmlDocument over HtmlDocument, LegalInformation over LegalInformation), as Horizon mounts a patch over the base content of its type. An NCA the content meta does not list (renamed NCA files) is tried as before.
+- **Check:** `dm/tools/tests/test_pfs0_storage.py` (`CheckSparseHtmlExtraction`): a patch that reads over every base is read over the base of its type with the LegalInformation NCA listed first (case 7b), and a typed patch with no base of its type is read over none (7c).
+- **Found on:** [Minecraft Dungeons II](../../dm/games/0100A7C01B792000/README.md), base v65536 (file name `[v0]`) with update v131072 (1.1.3.0), from a package listing the LegalInformation NCA before the sparse HtmlDocument one: 1 file in 2 folders and exit 4 before, 29 files in 3 folders after, as with the package the profile was brought up on.
 
 ### Unreal 4.27 shaders with 8-byte hashes, an untagged record or a version 12 pak
 
