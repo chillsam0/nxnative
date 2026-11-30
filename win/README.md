@@ -9,7 +9,7 @@ Verified on Windows 11 with LLVM 23.1.4, Metal Developer Tools for Windows 6.2 (
 
 - **Shaders:** MSL shaders compile to `.metallib` via Apple's Metal Developer Tools for Windows (`air64-apple-ios*` and macOS).
 - **Compile & link:** `win/compile_check.py` compiles and links all app sources with LLVM `clang` + `ld64.lld` (host, NVN-on-Metal 4, Vulkan/GL layers, libvpx, dav1d, iOS front end, and `Launcher.m`).
-- **Unit tests:** `win/tests/test_win.py` covers toolchain discovery, `xcrun` argument mapping, `sitecustomize` shims (including AES ECB/CBC), `pack_ipa.py`, `extract_xip.py`, `mods.py`, `sdk_auto_cuts.py`, and upstream mirror checks.
+- **Unit tests:** `win/tests/test_win.py` covers toolchain discovery, `xcrun` argument mapping, `sitecustomize` shims (including AES ECB/CBC), `pack_ipa.py`, `extract_xip.py`, `mods.py` (including `RomFS.img` overlays), `sdk_auto_cuts.py`, shared object caching, GUI CLI args, and upstream parity checks (hook signatures, `Launcher.m` `@_cdecl` exports, and `project.yml` `Info.plist` keys). Also run automatically on Windows and Ubuntu via `.github/workflows/win-tests.yml`.
 
 ## How each macOS step is replaced
 
@@ -33,8 +33,9 @@ These steps already run on Windows as they are: `nx_extract` (.NET, LibHac), the
 
 ### GUI and Mods
 
-- **Desktop GUI (Windows):** Double-click `Build-IPA-GUI.bat` in the repository root (or run `pythonw win/gui.pyw`) to pick game files (`.nsp`, `.xci`, `.nsz`, `.xcz`, `.nup`) and `prod.keys` and monitor live JSON progress.
-- **Game mods (`win/mods.py`):** Place Switch-style mods in a `mods/` folder beside your game files (`mods/<name>/exefs/<build ID>.ips` or `*.pchtxt`, `mods/<name>/romfs/...`, or Atmosphere's `mods/atmosphere/contents/<title ID>/exefs|romfs`). Code patches become verified rewriter cuts (profile fixes take precedence on overlap); RomFS mods overlay via hard links.
+- **Desktop GUI (Windows):** Double-click `Build-IPA-GUI.bat` in the repository root (or run `pythonw win/gui.pyw`) to drag-and-drop or pick game files (`.nsp`, `.xci`, `.nsz`, `.xcz`, `.nup`), `prod.keys`, or a `mods/` folder, configure advanced options (app name, language, bundle ID, FPS counter, custom icon, PSO iOS target, clean compile cache), inspect/re-check tools or extract `Xcode_*.xip` from the status pill, and monitor live JSON progress.
+- **Game mods (`win/mods.py`):** Place Switch-style mods in a `mods/` folder beside your game files (or pass `--mods <dir>`): `mods/<name>/exefs/<build ID>.ips` or `*.pchtxt`, `mods/<name>/romfs/...`, or Atmosphere's `mods/atmosphere/contents/<title ID>/exefs|romfs`. Code patches become verified rewriter cuts (profile fixes take precedence on overlap); RomFS mods overlay directly onto `RomFS.img` (or folder RomFS via hard links) with stamp-based reuse.
+- **Shared compile cache:** Game-independent C/assembly objects (`libvpx`, `dav1d`) and `host_msl_gen.h` are cached under `win/build/obj` and `win/build/host_msl` across games (pass `--clean-obj` to clear the shared object cache).
 
 ### LÖVE games without the Mac host
 

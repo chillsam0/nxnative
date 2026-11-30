@@ -30,80 +30,112 @@ def _ensure_dotnet_tool(proj_rel, out_rel, exe_name, want_sha, extra_args=()):
     return exe
 
 
-def main():
-    if sys.platform == 'darwin':
-        sys.exit('win/build_ipa_windows.py is the Windows/Linux driver: on a Mac run scripts/build_ipa_from_nsp.py')
-    if os.name != 'nt':
-        os.environ['NXW_LINUX'] = '1'
-    for bad in ('--prepare-xcode',):
-        if bad in sys.argv:
-            sys.exit(f'{bad} needs a Mac with Xcode')
-    for i, a in enumerate(sys.argv):
-        if (a == '--platform' and i + 1 < len(sys.argv) and sys.argv[i + 1] != 'ios') or (a.startswith('--platform=') and a != '--platform=ios'):
-            sys.exit('only --platform ios builds on Windows (the Mac platforms run the game in the Mac host)')
+def _discover_mods_dir(argv_rest):
+    """Find the mods/ directory from NXW_MODS_DIR or beside the game files passed on the CLI."""
+    explicit = os.environ.get('NXW_MODS_DIR')
+    if explicit:
+        p = Path(explicit)
+        return p if p.is_dir() else None
+    # Scan positional arguments (skipping known value-taking options)
+    skip_next = False
+    value_opts = {'-k', '--keys', '--aoc-dir', '--title-id', '-p', '--package', '-o', '--out',
+                  '--app-name', '--bundle-id', '--romfs', '--platform', '--icon', '--fallback-icon',
+                  '--mac-sign', '--team-id', '--xcode-workspace', '-l', '--language', '--work-dir',
+                  '--env-file', '--gpu', '--glslc-play', '--nvn-runtime-python', '--program',
+                  '--profile-out', '--progress'}
+    pos = []
+    for a in argv_rest:
+        if skip_next: skip_next = False; continue
+        if a in value_opts: skip_next = True; continue
+        if a.startswith('-'): continue
+        pos.append(a)
+    if not pos: return None
+    nsp = Path(pos[0]).resolve()
+    base = nsp.parent if nsp.is_file() else nsp
+    cands = [base / 'mods']
+    if base.name.endswith('_nxw'): cands.append(base.parent / 'mods')
+    return next((c for c in cands if c.is_dir()), None)
 
-    if '-h' in sys.argv or '--help' in sys.argv:
-        print('Windows options:\n'
-              '  --entitlements      embed Increased Memory Limit entitlement via ad-hoc Mach-O signature (default)\n'
-              '  --no-entitlements   leave executable unsigned without entitlements\n'
-              '  (Use --romfs separate for a small IPA + separate Documents/romfs.img)\n')
 
-    rest = []
-    for a in sys.argv[1:]:
-        if a == '--entitlements': os.environ['NXW_ENTITLEMENTS'] = '1'
-        elif a == '--no-entitlements': os.environ['NXW_ENTITLEMENTS'] = '0'
-        elif a == '--split-data': rest += ['--romfs', 'separate']
-        else: rest.append(a)
-    sys.argv[1:] = rest
+def _registered_cuts_from_files(files):
+    """Load CUTS dicts from patch files ({build_id: list_of_cuts}) and the set of build IDs each file claims."""
+    registered = {}
+    for pf in files:
+        pf = Path(pf)
+        if not pf.is_file() or pf.suffix != '.py': continue
+        spec = importlib.util.spec_from_file_location(f'_nxw_inspect_{pf.stem}', pf)
+        if not spec or not spec.loader: continue
+        m = importlib.util.module_from_spec(spec)
+        try: spec.loader.exec_module(m)
+        except Exception: continue
+        for bid, cuts in getattr(m, 'CUTS', {}).items():
+            registered.setdefault(bid, []).extend(cuts)
+    return registered
 
-    # Ensure every child Python loads our subprocess/LF/Windows shim
-    os.environ['PYTHONPATH'] = os.pathsep.join([str(SHIM)] + [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p and p != str(SHIM)])
-    os.environ.setdefault('PYTHONUTF8', '1')
-    os.environ.setdefault('J', str(max(8, 2 * (os.cpu_count() or 4))))
-    os.environ.setdefault('DMSH_PROCS', '0')   # Windows has no fork(); run dmsh_build.py's shader workers in threads of this process
-    # Metal Developer Tools for Windows ships 32023.850 while upstream locks Xcode 27.2's 32023.922
-    os.environ.setdefault('DM_ALLOW_OTHER_METAL', '1')
 
-    if Path(getattr(sys.modules.get('sitecustomize'), '__file__', '') or '').resolve() != (SHIM / 'sitecustomize.py').resolve():
-        _spec = importlib.util.spec_from_file_location('nxw_shim', SHIM / 'sitecustomize.py')
-        _spec.loader.exec_module(importlib.util.module_from_spec(_spec))
+def _prepare_auto_sdk_cuts(repo, exe_dir, out_json, log=print):
+    """Run win/sdk_auto_cuts.py as a fallback only when sdk_patches.py neither registers nor MATCH_CUTS-matches this sdk."""
+    sdk_p = Path(exe_dir) / 'sdk'
+    if not sdk_p.is_file(): return None
+    try:
+        sys.path.insert(0, str(repo / 'dm/tools'))
+        import nso_syms, nso_match
+        sdk_pf = repo / 'dm/tools/sdk_patches.py'
+        spec = importlib.util.spec_from_file_location('_nxw_sdk_patches', sdk_pf)
+        sdk_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sdk_mod)
+        raw = sdk_p.read_bytes()
+        bid = raw[0x40:0x50].hex()
+        if bid in getattr(sdk_mod, 'CUTS', {}):
+            return None
+        import struct
+        text_end = struct.unpack_from('<III', raw, 0x10)[2]
+        img = nso_syms.load(str(sdk_p))
+        if nso_match.resolve(img, text_end, getattr(sdk_mod, 'MATCH_CUTS', {}).get('sdk', [])):
+            return None
+        import sdk_auto_cuts
+        cuts = sdk_auto_cuts.find(img, text_end, log=log)
+        if not cuts: return None
+        out_json = Path(out_json)
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps({bid: [list(c) for c in cuts]}, indent=1) + '\n', encoding='utf-8')
+        log(f'sdk auto cuts: {len(cuts)} fallback cut(s) for unregistered sdk {bid[:16]}')
+        return out_json
+    except Exception as e:
+        log(f'sdk auto cuts: skipped ({e})')
+        return None
 
-    sys.path.insert(0, str(WIN))
-    import toolchain as tc, doctor
 
-    # Put LLVM, VulkanSDK (spirv-cross, glslang), zstd, dotnet and Python Scripts (nsz) on PATH
-    extra = [str(p) for p in (tc.llvm_bin(),) if p]
-    for tname in ('spirv-cross', 'zstd', 'glslang', 'glslangValidator'):
-        tp = tc.tool_on_path(tname)
-        if tp and str(tp.parent) not in extra: extra.append(str(tp.parent))
-    if tc.WINDOWS:
-        py_scripts = Path(sys.executable).parent / 'Scripts'
-        user_scripts = Path(os.environ.get('APPDATA', '')) / f'Python/Python{sys.version_info.major}{sys.version_info.minor}/Scripts'
-        for sd in (py_scripts, user_scripts, Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'dotnet'):
-            if sd.is_dir() and str(sd) not in extra: extra.append(str(sd))
-    os.environ['PATH'] = os.pathsep.join(extra + [os.environ.get('PATH', '')])
+def _prepare_mod_cuts(mods_dir, exe_dir, mod_names, existing_patch_files, out_json, log=print):
+    """Convert .ips / .pchtxt mods into NXW_MOD_CUTS JSON ({extend, new}) without overriding registered profile cuts."""
+    if not mods_dir: return None
+    import mods as mods_mod
+    patch_fs, _ = mods_mod.find(mods_dir)
+    if not patch_fs: return None
+    registered = _registered_cuts_from_files(existing_patch_files)
+    by_bid = mods_mod.cuts_for(patch_fs, exe_dir, mod_names, registered=registered, log=log)
+    if not by_bid: return None
+    payload = {'extend': {}, 'new': {}}
+    for bid, cuts in by_bid.items():
+        bucket = 'extend' if bid in registered else 'new'
+        payload[bucket][bid] = cuts
+    out_json = Path(out_json)
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(payload, indent=1) + '\n', encoding='utf-8')
+    return out_json
 
-    sc = tc.tool_on_path('spirv-cross')
-    if sc: os.environ.setdefault('SPIRV_CROSS', str(sc))
 
-    # Ensure native Windows dmsh_xlate.exe and nx_extract.exe match in-repo sources
-    sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
-    import dmsh_chain
-    xl_sha = dmsh_chain.xlate_source_sha()
-    xl_exe = _ensure_dotnet_tool('dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj', 'build/tools/dmsh_xlate', 'dmsh_xlate', xl_sha, (f'-p:XlateSourceSha={xl_sha}',))
-    os.environ['XLATE'] = str(xl_exe)
-
-    spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
-    up = importlib.util.module_from_spec(spec)
-    sys.modules['build_ipa_from_nsp'] = up
-    spec.loader.exec_module(up)
+def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=None, mods_dir=None):
+    """Install all Windows/Linux monkey-patches on the loaded scripts/build_ipa_from_nsp.py module."""
+    import doctor
     BuildError = up.BuildError
-
-    nx_exe = _ensure_dotnet_tool('dm/tools/nx_extract/nx_extract.csproj', 'build/tools/nx_extract', 'nx_extract', up.nx_extract_source_sha(REPO))
-    up.TOOL_PATHS = extra
-    up.translator_key = lambda _xlate: ('files', [xl_exe])
-    _orig_build_shaders = up.build_shaders
-    up.build_shaders = lambda py, repo, sh, xlate, env, logs, g, *a, **kw: _orig_build_shaders(py, repo, sh, xl_exe, env, logs, g, *a, **kw)
+    up.TOOL_PATHS = list(extra_paths)
+    if xl_exe is not None:
+        up.translator_key = lambda xlate: ('files', [xl_exe])
+        _orig_build_shaders = up.build_shaders
+        def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, seen=None, pull=None):
+            return _orig_build_shaders(py, repo, sh, xl_exe, env, logs, g, pkg_key=pkg_key, mac=mac, seen=seen, pull=pull)
+        up.build_shaders = build_shaders
 
     def check_prereqs(env, xlate, mac=False):
         if mac: raise BuildError('the Mac platforms need a Mac')
@@ -111,23 +143,68 @@ def main():
         if bad: raise BuildError('missing on this PC: ' + '; '.join(f'{r["name"]} ({r["how"]})' for r in bad) + ' (python win/doctor.py lists them)')
     up.check_prereqs = check_prereqs
 
-    def find_nx_extract(repo, env):
-        r = subprocess.run([str(nx_exe), '--source-sha'], capture_output=True, text=True, env=env, timeout=60, errors='replace')
-        got, want = r.stdout.strip(), up.nx_extract_source_sha(repo)
-        if r.returncode or got != want:
-            raise BuildError(f'nx_extract mismatch ({got} / {want}): delete win/build/tools/nx_extract and rerun')
-        return nx_exe
-    up.find_nx_extract = find_nx_extract
+    if nx_exe is not None:
+        def find_nx_extract(repo, env):
+            r = subprocess.run([str(nx_exe), '--source-sha'], capture_output=True, text=True, env=env, timeout=60, errors='replace')
+            got, want = r.stdout.strip(), up.nx_extract_source_sha(repo)
+            if r.returncode or got != want:
+                raise BuildError(f'nx_extract mismatch ({got} / {want}): delete win/build/tools/nx_extract and rerun')
+            return nx_exe
+        up.find_nx_extract = find_nx_extract
 
-    # Upstream sdk_patches.py + engine_patches.py now apply automatic function-matched SDK/engine cuts (MATCH_CUTS).
-    # Keep orig_rewrite untouched unless mod cuts are provided.
     orig_patch_files = up.patch_files
-
     def patch_files(repo, exe_dir, mods, game_id=None):
         f = orig_patch_files(repo, exe_dir, mods, game_id)
-        extra_f = [Path(j) for j in (os.environ.get('NXW_MOD_CUTS'),) if j and Path(j).exists()]
+        extra_f = [Path(j) for j in (os.environ.get('NXW_MOD_CUTS'), os.environ.get('NXW_AUTO_SDK_CUTS')) if j and Path(j).is_file()]
         return f + extra_f
     up.patch_files = patch_files
+
+    orig_rewrite = up.rewrite
+    def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
+        env2 = dict(env)
+        tmp_dir = Path(out).parent / 'tmp'
+        mod_names = g.modules_in(exe_dir)
+        existing_pf = orig_patch_files(repo, exe_dir, mod_names, env2.get('DM_GAME'))
+        prev_mod = os.environ.get('NXW_MOD_CUTS')
+        prev_sdk = os.environ.get('NXW_AUTO_SDK_CUTS')
+        try:
+            mod_json = _prepare_mod_cuts(mods_dir, exe_dir, mod_names, existing_pf, tmp_dir / 'mod_cuts.json', log=up.say)
+            if mod_json:
+                env2['NXW_MOD_CUTS'] = str(mod_json)
+                os.environ['NXW_MOD_CUTS'] = str(mod_json)
+            else:
+                env2.pop('NXW_MOD_CUTS', None)
+                os.environ.pop('NXW_MOD_CUTS', None)
+            auto_json = _prepare_auto_sdk_cuts(repo, exe_dir, tmp_dir / 'auto_sdk_cuts.json', log=up.say)
+            if auto_json:
+                env2['NXW_AUTO_SDK_CUTS'] = str(auto_json)
+                os.environ['NXW_AUTO_SDK_CUTS'] = str(auto_json)
+            else:
+                env2.pop('NXW_AUTO_SDK_CUTS', None)
+                os.environ.pop('NXW_AUTO_SDK_CUTS', None)
+            return orig_rewrite(py, repo, exe_dir, out, env2, logs, g, provisional=provisional)
+        finally:
+            if prev_mod is None: os.environ.pop('NXW_MOD_CUTS', None)
+            else: os.environ['NXW_MOD_CUTS'] = prev_mod
+            if prev_sdk is None: os.environ.pop('NXW_AUTO_SDK_CUTS', None)
+            else: os.environ['NXW_AUTO_SDK_CUTS'] = prev_sdk
+    up.rewrite = rewrite
+
+    orig_packed_romfs = up.packed_romfs
+    def packed_romfs(repo, game, app):
+        source = orig_packed_romfs(repo, game, app)
+        if not mods_dir:
+            return source
+        import mods as mods_mod
+        _, romfs_dirs = mods_mod.find(mods_dir)
+        if not romfs_dirs:
+            return source
+        if up.rfs.is_image(source):
+            dst = mods_mod.overlay_romfs_image(Path(source), romfs_dirs, Path(game) / 'RomFS.mods.img', log=up.say)
+            return up.rfs.Path(dst)
+        dst = mods_mod.overlay_romfs(Path(source), romfs_dirs, Path(game) / 'RomFS.mods', log=up.say)
+        return up.rfs.Path(dst)
+    up.packed_romfs = packed_romfs
 
     up.can_clone = lambda d: False
     up.apple_silicon = lambda: True
@@ -154,7 +231,7 @@ def main():
     up.region_check = region_skip
 
     xc = [sys.executable, str(WIN / 'xcrun.py')]
-    up.toolchain = lambda repo=None, env=None: (
+    up.toolchain = lambda repo, env=None: (
         ('cmd', xc + ['-sdk', 'iphoneos', 'metal', '--version']),
         ('cmd', xc + ['-sdk', 'macosx', 'metal', '--version']),
         ('files', [sc]) if sc else ('cmd', [os.environ.get('SPIRV_CROSS', 'spirv-cross'), '--version']),
@@ -183,7 +260,7 @@ def main():
         stem = (g.get('ipa') or f'{g.id}.ipa').rsplit('.', 1)[0]
         out = nsp / f'{stem}-capture.ipa'
         nacp = d / 'control.nacp'
-        try: gname = subprocess.run([sys.executable, str(REPO / 'dm/tools/nacp.py'), str(nacp)], capture_output=True, text=True).stdout.strip() if nacp.exists() else ''
+        try: gname = subprocess.run([sys.executable, str(repo / 'dm/tools/nacp.py'), str(nacp)], capture_output=True, text=True).stdout.strip() if nacp.exists() else ''
         except OSError: gname = ''
         cenv = dict(env, GAME=g.id, W=str(work / 'ipa_capture'), PATCHED=str(patched), ROMFS=str(up.rfs.source(d)), AOC=str(aoc or ''), GFXAPI='nvn' if msl else gfx, DM_ENV_FILE=str(envf), NXW_CAPTURE_IPA='1',
                     DM_DISPLAY_NAME=f'{gname or stem} (capture)', DM_SHOW_FPS='NO')
@@ -202,7 +279,9 @@ def main():
     up.capture_glslc = capture_glslc
 
     # Emulated ARM64 Oodle / LZ5 decoder for games that compress shaders with Oodle (Unreal, Trinity, etc.)
-    up.build_mac_host = lambda repo, out, env, logs, g: WIN / 'nxw_oodle_host'
+    def build_mac_host(repo, out, env, logs, g):
+        return WIN / 'nxw_oodle_host'
+    up.build_mac_host = build_mac_host
     up.UE_DECODE_SECS = up.UE_DECODE_SECS * 20
 
     import love_shaders
@@ -220,6 +299,98 @@ def main():
         up.PROG.end(f'{len(r[0])} shaders')
         return out
     up.capture_shaders = capture_shaders
+
+
+def main():
+    if sys.platform == 'darwin':
+        sys.exit('win/build_ipa_windows.py is the Windows/Linux driver: on a Mac run scripts/build_ipa_from_nsp.py')
+    if os.name != 'nt':
+        os.environ['NXW_LINUX'] = '1'
+    for bad in ('--prepare-xcode',):
+        if bad in sys.argv:
+            sys.exit(f'{bad} needs a Mac with Xcode')
+    for i, a in enumerate(sys.argv):
+        if (a == '--platform' and i + 1 < len(sys.argv) and sys.argv[i + 1] != 'ios') or (a.startswith('--platform=') and a != '--platform=ios'):
+            sys.exit('only --platform ios builds on Windows (the Mac platforms run the game in the Mac host)')
+
+    if '-h' in sys.argv or '--help' in sys.argv:
+        print('Windows options:\n'
+              '  --entitlements       embed Increased Memory Limit entitlement via ad-hoc Mach-O signature (default)\n'
+              '  --no-entitlements    leave executable unsigned without entitlements\n'
+              '  --mods DIR           Switch-style mods folder (exefs/*.ips|*.pchtxt and romfs/...; auto-detected if mods/ sits beside game files)\n'
+              '  --pso-ios-min VER    override iOS deployment target for offline Metal 4 pipeline archives (e.g. 26.0)\n'
+              '  --clean-obj          clear the shared compiled object cache (win/build/obj) before building\n'
+              '  (Use --romfs separate for a small IPA + separate Documents/romfs.img)\n')
+
+    rest = []
+    it = iter(sys.argv[1:])
+    for a in it:
+        if a == '--entitlements': os.environ['NXW_ENTITLEMENTS'] = '1'
+        elif a == '--no-entitlements': os.environ['NXW_ENTITLEMENTS'] = '0'
+        elif a == '--split-data': rest += ['--romfs', 'separate']
+        elif a == '--mods':
+            try: os.environ['NXW_MODS_DIR'] = next(it)
+            except StopIteration: sys.exit('--mods requires a directory path')
+        elif a.startswith('--mods='): os.environ['NXW_MODS_DIR'] = a.split('=', 1)[1]
+        elif a == '--pso-ios-min':
+            try: os.environ['DM_PSO_IOS_MIN'] = next(it)
+            except StopIteration: sys.exit('--pso-ios-min requires a version (e.g. 26.0)')
+        elif a.startswith('--pso-ios-min='): os.environ['DM_PSO_IOS_MIN'] = a.split('=', 1)[1]
+        elif a == '--clean-obj':
+            shutil.rmtree(WIN / 'build/obj', ignore_errors=True)
+        else: rest.append(a)
+    sys.argv[1:] = rest
+
+    # Ensure every child Python loads our subprocess/LF/Windows shim
+    os.environ['PYTHONPATH'] = os.pathsep.join([str(SHIM)] + [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p and p != str(SHIM)])
+    os.environ.setdefault('PYTHONUTF8', '1')
+    os.environ.setdefault('J', str(max(8, 2 * (os.cpu_count() or 4))))
+    os.environ.setdefault('DMSH_PROCS', '0')   # Windows has no fork(); run dmsh_build.py's shader workers in threads of this process
+    # Metal Developer Tools for Windows ships 32023.850 while upstream locks Xcode 27.2's 32023.922
+    os.environ.setdefault('DM_ALLOW_OTHER_METAL', '1')
+
+    if Path(getattr(sys.modules.get('sitecustomize'), '__file__', '') or '').resolve() != (SHIM / 'sitecustomize.py').resolve():
+        _spec = importlib.util.spec_from_file_location('nxw_shim', SHIM / 'sitecustomize.py')
+        _spec.loader.exec_module(importlib.util.module_from_spec(_spec))
+
+    sys.path.insert(0, str(WIN))
+    import toolchain as tc
+
+    # Put LLVM, VulkanSDK (spirv-cross, glslang), zstd, dotnet and Python Scripts (nsz) on PATH
+    extra = [str(p) for p in (tc.llvm_bin(),) if p]
+    for tname in ('spirv-cross', 'zstd', 'glslang', 'glslangValidator'):
+        tp = tc.tool_on_path(tname)
+        if tp and str(tp.parent) not in extra: extra.append(str(tp.parent))
+    if tc.WINDOWS:
+        py_scripts = Path(sys.executable).parent / 'Scripts'
+        user_scripts = Path(os.environ.get('APPDATA', '')) / f'Python/Python{sys.version_info.major}{sys.version_info.minor}/Scripts'
+        for sd in (py_scripts, user_scripts, Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'dotnet'):
+            if sd.is_dir() and str(sd) not in extra: extra.append(str(sd))
+    os.environ['PATH'] = os.pathsep.join(extra + [os.environ.get('PATH', '')])
+
+    sc = tc.tool_on_path('spirv-cross')
+    if sc: os.environ.setdefault('SPIRV_CROSS', str(sc))
+
+    # Ensure native Windows dmsh_xlate.exe and nx_extract.exe match in-repo sources
+    sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
+    import dmsh_chain
+    xl_sha = dmsh_chain.xlate_source_sha()
+    xl_exe = _ensure_dotnet_tool('dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj', 'build/tools/dmsh_xlate', 'dmsh_xlate', xl_sha, (f'-p:XlateSourceSha={xl_sha}',))
+    os.environ['XLATE'] = str(xl_exe)
+
+    spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+    up = importlib.util.module_from_spec(spec)
+    sys.modules['build_ipa_from_nsp'] = up
+    spec.loader.exec_module(up)
+
+    nx_exe = _ensure_dotnet_tool('dm/tools/nx_extract/nx_extract.csproj', 'build/tools/nx_extract', 'nx_extract', up.nx_extract_source_sha(REPO))
+    mods_dir = _discover_mods_dir(rest)
+    if mods_dir:
+        import mods as mods_mod
+        pfs, rds, mnames = mods_mod.summarize(mods_dir)
+        if pfs or rds:
+            up.say(f'mods: found {", ".join(mnames)} ({len(pfs)} code patch file(s), {len(rds)} RomFS folder(s)) in {mods_dir}')
+    install_hooks(up, repo=REPO, extra_paths=extra, xl_exe=xl_exe, nx_exe=nx_exe, sc=sc, mods_dir=mods_dir)
 
     sys.argv[0] = str(REPO / 'scripts/build_ipa_from_nsp.py')
     return up.cli(sys.argv[1:])

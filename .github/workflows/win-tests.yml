@@ -1,0 +1,26 @@
+name: Windows & Linux Port Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip lz4 capstone fonttools pillow zbic backports.zstd
+      - name: Run win/tests/test_win.py
+        run: python -m unittest win/tests/test_win.py -v

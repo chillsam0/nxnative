@@ -16,8 +16,11 @@ sdk = tc.ios_sdk() or ba.die('no iPhoneOS SDK')
 clang = tc.llvm_tool('clang') or ba.die('no clang')
 
 (work / 'profile').mkdir(parents=True, exist_ok=True)
-ba.py(ba.DM / 'games/game.py', 'header', game, work / 'profile/game_profile.h')
-msl_h_dir = ba.build_host_msl(work / 'host_msl/host_msl_gen.h')
+tmp_hdr = work / 'profile/game_profile.h.tmp'
+ba.py(ba.DM / 'games/game.py', 'header', game, tmp_hdr)
+ba._write_if_changed(work / 'profile/game_profile.h', tmp_hdr.read_text(encoding='utf-8'))
+tmp_hdr.unlink(missing_ok=True)
+msl_h_dir = ba.build_host_msl(WIN / 'build/host_msl/host_msl_gen.h')
 
 items, host_incs = ba.host_sources(work / 'profile', msl_h_dir)
 ios_incs = [(ba.IOS / 'Sources').resolve()] + host_incs
@@ -32,7 +35,7 @@ if rt:
                        capture_output=True, text=True)
     if r.returncode: print(r.stderr, file=sys.stderr); ba.die('compat_rt.c failed')
 
-objs = ba.compile_items(clang, sdk, items, work / 'obj')
+objs = ba.compile_items(clang, sdk, items, work / 'obj', shared_obj_dir=WIN / 'build/obj', shared_exclude_dirs=(work / 'profile',))
 fws = ba.frameworks(sdk, [f for f, _, _ in items])
 exe = work / 'DmIOS'
 ba.link(clang, sdk, objs, fws, [], exe, sign_adhoc=True)

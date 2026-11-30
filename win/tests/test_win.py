@@ -435,6 +435,204 @@ class Mods(unittest.TestCase):
             mods.overlay_romfs(romfs, rdirs, out, log=logs.append)
             self.assertTrue(any('reusing' in m for m in logs))
 
+    def test_overlay_romfs_image_replaces_and_adds(self):
+        import mods
+        sys.path.insert(0, str(REPO / 'dm/tools'))
+        import romfs_image
+        def _read_entry(img, idx, path):
+            isdir, off, sz = idx[path]
+            self.assertFalse(isdir)
+            with open(img, 'rb') as f:
+                f.seek(off)
+                return f.read(sz)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            base_dir = root / 'base'; (base_dir / 'Data').mkdir(parents=True)
+            (base_dir / 'Data/a.bin').write_bytes(b'orig-aaaa')
+            (base_dir / 'Data/b.bin').write_bytes(b'orig-bbbb')
+            src_img = root / 'RomFS.img'
+            romfs_image.pack(base_dir, src_img)
+
+            m1 = root / 'mods/01_first/romfs'; (m1 / 'data').mkdir(parents=True)
+            (m1 / 'data/a.bin').write_bytes(b'mod1-a')
+            m2 = root / 'mods/02_second/romfs'; (m2 / 'data').mkdir(parents=True); (m2 / 'Extra').mkdir(parents=True)
+            (m2 / 'data/a.bin').write_bytes(b'mod2-longer-replacement!')
+            (m2 / 'Extra/new.txt').write_bytes(b'brand-new-file')
+
+            dst_img = root / 'RomFS.mods.img'
+            logs = []
+            mods.overlay_romfs_image(src_img, [m1, m2], dst_img, log=logs.append)
+            self.assertTrue(dst_img.is_file())
+            idx = romfs_image.read_index(dst_img)
+            self.assertEqual(_read_entry(dst_img, idx, 'Data/a.bin'), b'mod2-longer-replacement!')
+            self.assertEqual(_read_entry(dst_img, idx, 'Data/b.bin'), b'orig-bbbb')
+            self.assertEqual(_read_entry(dst_img, idx, 'Extra/new.txt'), b'brand-new-file')
+
+            # Second call reuses the stamped image
+            logs.clear()
+            mods.overlay_romfs_image(src_img, [m1, m2], dst_img, log=logs.append)
+            self.assertTrue(any('reusing' in m for m in logs))
+
+            # Changing a mod file invalidates the stamp and rebuilds
+            (m2 / 'Extra/new.txt').write_bytes(b'updated-new-file!')
+            logs.clear()
+            mods.overlay_romfs_image(src_img, [m1, m2], dst_img, log=logs.append)
+            self.assertFalse(any('reusing' in m for m in logs))
+            idx2 = romfs_image.read_index(dst_img)
+            self.assertEqual(_read_entry(dst_img, idx2, 'Extra/new.txt'), b'updated-new-file!')
+
+
+class UpstreamParity(unittest.TestCase):
+    def _shim_env(self):
+        env = dict(os.environ, PYTHONPATH=str(WIN / 'pyshim'))
+        if os.name != 'nt':
+            env['NXW_LINUX'] = '1'
+        return env
+
+    def test_hook_signatures_match_build_ipa_from_nsp(self):
+        code = f"""
+import importlib.util, inspect, sys
+from pathlib import Path
+sys.path.insert(0, {str(WIN)!r})
+import build_ipa_windows as biw
+spec = importlib.util.spec_from_file_location('_up_sig_check', {str(REPO / 'scripts/build_ipa_from_nsp.py')!r})
+up = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(up)
+hooked = (
+    'build_shaders', 'check_prereqs', 'find_nx_extract', 'patch_files',
+    'rewrite', 'packed_romfs', 'heap_check', 'region_check', 'toolchain',
+    'capture_glslc', 'build_mac_host', 'capture_shaders', 'can_clone',
+    'apple_silicon', 'translator_key',
+)
+orig_sigs = {{name: inspect.signature(getattr(up, name)) for name in hooked}}
+biw.install_hooks(up, repo=Path({str(REPO)!r}), xl_exe=Path('dmsh_xlate'), nx_exe=Path('nx_extract'))
+for name, orig_sig in orig_sigs.items():
+    new_sig = inspect.signature(getattr(up, name))
+    o_spec = [(p.name, p.kind, p.default is not inspect.Parameter.empty) for p in orig_sig.parameters.values()]
+    n_spec = [(p.name, p.kind, p.default is not inspect.Parameter.empty) for p in new_sig.parameters.values()]
+    assert n_spec == o_spec, f'hook signature drift on {{name}}: upstream={{orig_sig}}, win={{new_sig}}'
+print('signatures ok')
+"""
+        r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=self._shim_env())
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('signatures ok', r.stdout)
+
+    def test_launcher_exports_all_swift_cdecl_symbols(self):
+        import re
+        cdecl_re = re.compile(r'@_cdecl\("([^"]+)"\)')
+        swift_syms = set()
+        for sf in sorted((REPO / 'dm/ios/Sources').glob('*.swift')):
+            swift_syms.update(cdecl_re.findall(sf.read_text(encoding='utf-8')))
+        self.assertTrue(swift_syms, 'expected @_cdecl symbols in dm/ios/Sources/*.swift')
+        launcher_m = (WIN / 'ios/Launcher.m').read_text(encoding='utf-8')
+        for sym in sorted(swift_syms):
+            self.assertRegex(launcher_m, rf'\b{re.escape(sym)}\s*\(', f'win/ios/Launcher.m missing @_cdecl symbol {sym}')
+
+    def test_info_plist_matches_project_yml(self):
+        import re, build_app
+        yml_lines = (REPO / 'dm/ios/project.yml').read_text(encoding='utf-8').splitlines()
+        in_props = False
+        prop_keys = []
+        for ln in yml_lines:
+            if re.match(r'^      properties:\s*$', ln):
+                in_props = True
+                continue
+            if in_props:
+                if re.match(r'^    \S', ln) or re.match(r'^      \S', ln) and not ln.startswith('        '):
+                    break
+                m = re.match(r'^        ([A-Za-z0-9_~]+):', ln)
+                if m:
+                    prop_keys.append(m.group(1))
+        self.assertTrue(prop_keys, 'failed to parse info.properties keys from dm/ios/project.yml')
+        pl = build_app.info_plist('org.nxnative.test', 'Test', '1.0', 'public.app-category.games', True, 'en-US', '27.3', '24C5049b', True)
+        for k in prop_keys:
+            self.assertIn(k, pl, f'win/build_app.py info_plist missing dm/ios/project.yml key {k}')
+
+    def test_mods_wiring_discover_and_packed_romfs(self):
+        import build_ipa_windows as biw
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            nsp = root / 'game_nxw'; nsp.mkdir()
+            (root / 'mods/my_mod/romfs').mkdir(parents=True)
+            (root / 'mods/my_mod/romfs/hello.txt').write_bytes(b'modded!')
+            prev = os.environ.pop('NXW_MODS_DIR', None)
+            try:
+                found = biw._discover_mods_dir(['-k', 'prod.keys', str(nsp)])
+                self.assertEqual(found, (root / 'mods').resolve())
+            finally:
+                if prev is not None: os.environ['NXW_MODS_DIR'] = prev
+
+            code = f"""
+import importlib.util, sys
+from pathlib import Path
+sys.path.insert(0, {str(WIN)!r})
+sys.path.insert(0, {str(REPO / 'dm/tools')!r})
+import build_ipa_windows as biw, romfs_image
+root = Path({str(root)!r})
+base_dir = root / 'base'; base_dir.mkdir()
+(base_dir / 'hello.txt').write_bytes(b'stock')
+game_dir = root / 'v0'; game_dir.mkdir()
+romfs_image.pack(base_dir, game_dir / 'RomFS.img')
+spec = importlib.util.spec_from_file_location('_up_mods_check', {str(REPO / 'scripts/build_ipa_from_nsp.py')!r})
+up = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(up)
+up.say = lambda *_a, **_kw: None
+biw.install_hooks(up, repo=Path({str(REPO)!r}), mods_dir=root / 'mods')
+out_rfs = up.packed_romfs(Path({str(REPO)!r}), game_dir, 0x0100000000000000)
+assert (out_rfs / 'hello.txt').read_bytes() == b'modded!'
+print('packed_romfs mods ok')
+"""
+            r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=self._shim_env())
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn('packed_romfs mods ok', r.stdout)
+
+
+class SharedObjCache(unittest.TestCase):
+    def test_shareable_classification_and_write_if_changed(self):
+        import build_app
+        with tempfile.TemporaryDirectory() as d:
+            gen = Path(d) / 'Gen'; (gen / 'profile').mkdir(parents=True)
+            vpx_c = REPO / 'dm/third_party/libvpx/vp8/vp8_dx_iface.c'
+            host_c = REPO / 'dm/host/main.c'
+            embed_s = gen / 'embed.S'
+            self.assertTrue(build_app._is_shareable_item(vpx_c, [REPO / 'dm/third_party/libvpx'], (gen,)))
+            self.assertFalse(build_app._is_shareable_item(host_c, [gen / 'profile', REPO / 'dm/host'], (gen,)))
+            self.assertFalse(build_app._is_shareable_item(embed_s, [REPO / 'dm/host'], (gen,)))
+
+            hdr = gen / 'profile/game_profile.h'
+            self.assertTrue(build_app._write_if_changed(hdr, '#define X 1\n'))
+            mt1 = hdr.stat().st_mtime_ns
+            self.assertFalse(build_app._write_if_changed(hdr, '#define X 1\n'))
+            self.assertEqual(hdr.stat().st_mtime_ns, mt1)
+            self.assertTrue(build_app._write_if_changed(hdr, '#define X 2\n'))
+
+
+class DoctorAndGui(unittest.TestCase):
+    def test_doctor_reports_optional_unicorn(self):
+        import doctor
+        rows = doctor.checks()
+        uni = [r for r in rows if 'unicorn' in r['name']]
+        self.assertEqual(len(uni), 1)
+        self.assertFalse(uni[0]['required'])
+
+    def test_gui_build_cli_args(self):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader('_nxw_gui_mod', str(WIN / 'gui.pyw'))
+        spec = importlib.util.spec_from_loader('_nxw_gui_mod', loader)
+        gui = importlib.util.module_from_spec(spec)
+        loader.exec_module(gui)
+        cmd = gui.build_cli_args(
+            'D:/Games/Test', keys='D:/keys/prod.keys', out='D:/out.ipa', split=True, iml=False,
+            app_name='My Game', lang='ja', bundle_id='org.me.game', show_fps=False,
+            icon='D:/icon.png', mods_dir='D:/Games/Test/mods', pso_ios_min='26.0', clean_obj=True,
+        )
+        for tok in ('-k', 'D:/keys/prod.keys', '-o', 'D:/out.ipa', '--romfs', 'separate',
+                    '--no-entitlements', '--app-name', 'My Game', '-l', 'ja', '--bundle-id', 'org.me.game',
+                    '--no-show-fps', '--icon', 'D:/icon.png', '--mods', 'D:/Games/Test/mods',
+                    '--pso-ios-min', '26.0', '--clean-obj'):
+            self.assertIn(tok, cmd)
+
 
 class SdkAutoCuts(unittest.TestCase):
     def _synth_sdk(self, sym_name=b'_ZN2nn2os6detail20AddressRegionManagerC2Ev', include_align=True):

@@ -20,10 +20,18 @@ def checks():
     if tc.WINDOWS: add('Windows', True, sys.platform)
     else: add('Linux with Wine (runs the Windows Metal compiler)', tc.wine(), tc.wine() or 'wine not found', 'install wine (apt install wine64), or set "wine" in win/toolchain.json')
     add('Python 3.12+', sys.version_info >= (3, 12), sys.version.split()[0], 'https://www.python.org/downloads/')
-    for m, pip in (('lz4.block', 'lz4'), ('capstone', 'capstone'), ('fontTools', 'fonttools'), ('zbic', 'zbic'), ('PIL', 'pillow')):
+    for m, pip, req, note in (
+        ('lz4.block', 'lz4', True, ''),
+        ('capstone', 'capstone', True, ''),
+        ('fontTools', 'fonttools', True, ''),
+        ('zbic', 'zbic', True, ''),
+        ('PIL', 'pillow', False, 'app icon resizing'),
+        ('unicorn', 'unicorn', False, 'ARM64 Oodle/LZ5/GLSLC emulation (Unreal, Trinity, Bayonetta 3, etc.)'),
+    ):
         try: importlib.import_module(m); ok = True
         except ImportError: ok = False
-        add(f'python module {m}', ok, '', f'python -m pip install {pip}', required=m != 'PIL')
+        how = f'python -m pip install {pip}' + (f' ({note})' if note else '')
+        add(f'python module {m}', ok, '', how, required=req)
     zs = any(_spec_ok(m) for m in ('compression.zstd', 'backports.zstd'))
     add('python zstd (compression.zstd / backports.zstd)', zs, '', 'python -m pip install backports.zstd (Python before 3.14)')
 

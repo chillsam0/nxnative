@@ -6,8 +6,11 @@
 # The machine has no kernel: only code that computes (decoders, compilers) can run here, which is all these steps need.
 import struct
 from pathlib import Path
-from unicorn import Uc, UcError, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_PROT_ALL
-from unicorn.arm64_const import *
+try:
+    from unicorn import Uc, UcError, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_PROT_ALL
+    from unicorn.arm64_const import *
+except ImportError as _e:
+    raise ImportError('unicorn is required for ARM64 Oodle/LZ5/GLSLC emulation on Windows/Linux: run `python -m pip install unicorn`') from _e
 
 PAGE = 0x1000
 def up(n, a=PAGE): return (n + a - 1) & ~(a - 1)

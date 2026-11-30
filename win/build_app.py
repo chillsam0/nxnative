@@ -162,11 +162,58 @@ def dep_newer(o):
     return False
 
 
-def compile_items(clang, sdk, items, obj_dir, extra_defs=()):
+def _clang_sig(clang, sdk):
+    """Short stable identifier for the compiler + SDK pair (keys the shared cross-game object cache)."""
+    r = subprocess.run([str(clang), '--version'], capture_output=True, text=True)
+    ver = (r.stdout or '').splitlines()[0].strip() if r.returncode == 0 else str(clang)
+    sdk_ver, sdk_build = tc.sdk_settings(sdk)
+    return hashlib.sha256(f'{ver}\0{sdk}\0{sdk_ver}\0{sdk_build}'.encode('utf-8')).hexdigest()[:10]
+
+
+def _write_if_changed(path, text):
+    """Write text to path only when content differs, preserving mtime so incremental compiles reuse .o files."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        try:
+            if path.read_text(encoding='utf-8') == text:
+                return False
+        except OSError:
+            pass
+    path.write_text(text, encoding='utf-8')
+    return True
+
+
+def _is_shareable_item(f, incs, shared_exclude_dirs):
+    """True if compiling f depends only on repository sources/headers (no per-game generated dir like Gen/profile)."""
+    f_res = Path(f).resolve()
+    try:
+        f_res.relative_to(REPO.resolve())
+    except ValueError:
+        return False
+    for ex in shared_exclude_dirs:
+        if ex is None: continue
+        ex_res = Path(ex).resolve()
+        if f_res == ex_res or ex_res in f_res.parents:
+            return False
+        for inc in incs:
+            inc_res = Path(inc).resolve()
+            if inc_res == ex_res or ex_res in inc_res.parents:
+                return False
+    return True
+
+
+def compile_items(clang, sdk, items, obj_dir, extra_defs=(), shared_obj_dir=None, shared_exclude_dirs=()):
     target = f'arm64-apple-ios{tc.setting("ios_deployment", tc.IOS_DEPLOYMENT)}'
     base = ['-target', target, '-isysroot', str(sdk), '-Os', '-mcpu=apple-m1', '-w', '-fno-common', '-DNS_BLOCK_ASSERTIONS=1', *extra_defs]
     obj_dir.mkdir(parents=True, exist_ok=True)
+    csig = ''
+    if shared_obj_dir is not None:
+        shared_obj_dir = Path(shared_obj_dir)
+        shared_obj_dir.mkdir(parents=True, exist_ok=True)
+        csig = _clang_sig(clang, sdk)
     jobs, objs = [], []
+    reused_shared = 0
     main_c = (HOST / 'main.c').resolve()
     for f, extra_flags, incs in items:
         inc_flags = [f'-I{i}' for i in incs]
@@ -175,17 +222,27 @@ def compile_items(clang, sdk, items, obj_dir, extra_defs=()):
         elif f.suffix == '.m': flags = base + extra_flags + ['-std=gnu11', '-fobjc-arc'] + inc_flags
         elif f.suffix == '.S': flags = base + extra_flags + inc_flags
         else: continue
-        key = hashlib.sha256((str(f) + '\0' + '\0'.join(flags)).encode()).hexdigest()[:12]
-        o = obj_dir / f'{f.stem}-{key}.o'
+        use_shared = shared_obj_dir is not None and _is_shareable_item(f, incs, shared_exclude_dirs)
+        key_src = (csig + '\0' if use_shared else '') + str(f) + '\0' + '\0'.join(flags)
+        key = hashlib.sha256(key_src.encode()).hexdigest()[:12]
+        out_dir = shared_obj_dir if use_shared else obj_dir
+        o = out_dir / f'{f.stem}-{key}.o'
         objs.append(o)
-        if o.exists() and o.stat().st_mtime >= f.stat().st_mtime and not dep_newer(o): continue
+        if o.exists() and o.stat().st_mtime >= f.stat().st_mtime and not dep_newer(o):
+            if use_shared: reused_shared += 1
+            continue
         jobs.append((f, o, flags))
-    t(f'compile: {len(jobs)} of {len(objs)} files (clang {target})')
+    extra_msg = f', {reused_shared} from shared cache' if reused_shared else ''
+    t(f'compile: {len(jobs)} of {len(objs)} files{extra_msg} (clang {target})')
     def one(j):
         f, o, flags = j
         d = o.with_suffix('.d')
-        r = subprocess.run([str(clang), *flags, '-MMD', '-MF', str(d), '-c', str(f), '-o', str(o) + '.tmp'], capture_output=True, text=True)
-        if r.returncode == 0: os.replace(str(o) + '.tmp', o)
+        tmp_o = f'{o}.{os.getpid()}.tmp'
+        r = subprocess.run([str(clang), *flags, '-MMD', '-MF', str(d), '-c', str(f), '-o', tmp_o], capture_output=True, text=True)
+        if r.returncode == 0: os.replace(tmp_o, o)
+        else:
+            try: os.remove(tmp_o)
+            except OSError: pass
         return f, r
     bad = []
     with cf.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
@@ -479,14 +536,16 @@ def main():
 
     base = w / 'build/ios/win'
     gen, app = base / 'Gen', base / 'Payload/DmIOS.app'
-    if gen.exists(): shutil.rmtree(gen)
     if app.exists(): shutil.rmtree(app)
-    (gen / 'profile').mkdir(parents=True)
+    (gen / 'profile').mkdir(parents=True, exist_ok=True)
     app.mkdir(parents=True)
 
     t('generate Gen/ (profile header, host Metal shaders, embedded modules, tables)')
-    py(DM / 'games/game.py', 'header', game, gen / 'profile/game_profile.h')
-    msl_h_dir = build_host_msl(base / 'host_msl/host_msl_gen.h')
+    tmp_hdr = gen / 'profile/game_profile.h.tmp'
+    py(DM / 'games/game.py', 'header', game, tmp_hdr)
+    _write_if_changed(gen / 'profile/game_profile.h', tmp_hdr.read_text(encoding='utf-8'))
+    tmp_hdr.unlink(missing_ok=True)
+    msl_h_dir = build_host_msl(WIN / 'build/host_msl/host_msl_gen.h')
 
     es = gen / 'embed.S'
     embed_flags = []
@@ -506,7 +565,8 @@ def main():
         jargs = ['--jit', str(jit_img)] if jit_img.is_file() else []
         embed_flags = py(IOS / 'tools/gen_embed.py', *jargs, patched0, es, *mods0).split()
         es_text = es.read_text(encoding='utf-8')
-    es.write_text(re.sub(r'\.incbin "([^"]*)"', lambda m: '.incbin "' + m.group(1).replace('\\', '/') + '"', es_text), encoding='utf-8')
+    es_fixed = re.sub(r'\.incbin "([^"]*)"', lambda m: '.incbin "' + m.group(1).replace('\\', '/') + '"', es_text)
+    es.write_text(es_fixed, encoding='utf-8')   # always touch so clang re-assembles updated .incbin binaries
 
     dmres = app / 'dm'
     dmres.mkdir()
@@ -542,18 +602,23 @@ def main():
     if gfx0 == 'nvn' and not capture and gpus and gpus != 'none' and (prof0.dir / 'shader_pairs.tsv').exists():
         pso_osmin = env.get('DM_PSO_IOS_MIN') or (sdk_ver.split('.')[0] + '.0' if sdk_ver else tc.IOS_DEPLOYMENT)
         tt_err = probe_metal_tt(gpus, pso_osmin)
+        if tt_err and not env.get('DM_PSO_IOS_MIN') and 'deployment target' in tt_err.lower() and env.get('NXW_PSO_AUTO_FALLBACK', '1') != '0':
+            fb = tc.setting('ios_deployment', tc.IOS_DEPLOYMENT)
+            if fb != pso_osmin and probe_metal_tt(gpus, fb) is None:
+                t(f'pipeline archive: metal-tt does not support iOS {pso_osmin} ({tt_err}); using iOS {fb} instead (forward-compatible on iOS {fb}+)')
+                pso_osmin = fb
+                tt_err = None
         if tt_err:
             hint = ''
             if not env.get('DM_PSO_IOS_MIN') and 'deployment target' in tt_err.lower():
-                hint = ' (Metal Developer Tools for Windows only supports up to iOS 26.x; set DM_PSO_IOS_MIN=26.0 if your device runs iOS 26, or let iOS 27 build bases on first start)'
+                hint = ' (Metal Developer Tools for Windows only supports up to iOS 26.x; pass --pso-ios-min 26.0 or set DM_PSO_IOS_MIN=26.0)'
             t(f'pipeline archive skipped for {gpus} (iOS {pso_osmin}): {tt_err}{hint}')
         else:
             pso = w / 'build/ios/pso/bundle'
             t(f'pipeline archive for {gpus} (metal-tt, iOS {pso_osmin}; minutes when its inputs changed)')
             r = subprocess.run(
                 [sys.executable, str(DM / 'gfx/tools/pso_offline.py'), '--game', game, '--msl', str(msl_ios0 / msldir0),
-                 '--out', str(pso), '--work', str(w / 'build/ios/pso/work'), '--gpu', gpus]
-                + (['--os-min', env['DM_PSO_IOS_MIN']] if env.get('DM_PSO_IOS_MIN') else []),
+                 '--out', str(pso), '--work', str(w / 'build/ios/pso/work'), '--gpu', gpus, '--os-min', pso_osmin],
                 env=shim_env()
             )
             if r.returncode:
@@ -591,7 +656,8 @@ def main():
         if r.returncode: print(r.stderr, file=sys.stderr); die('compat_rt.c failed to compile')
 
     want_ent = env.get('DM_ENTITLEMENTS', 'default') != '' and env.get('NXW_ENTITLEMENTS', '1') != '0'
-    objs = compile_items(clang, sdk, items, base / 'obj')
+    shared_obj = None if env.get('NXW_SHARED_OBJ') == '0' else (WIN / 'build/obj')
+    objs = compile_items(clang, sdk, items, base / 'obj', shared_obj_dir=shared_obj, shared_exclude_dirs=(gen,))
     link(clang, sdk, objs, fws, embed_flags, app / 'DmIOS', sign_adhoc=want_ent)
 
     if want_ent:
