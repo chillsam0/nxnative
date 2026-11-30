@@ -318,5 +318,179 @@ with tempfile.TemporaryDirectory() as d:
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         self.assertIn("files ['README.md', 'game.tsv']", r.stdout, r.stderr[-2000:])
 
+
+class AesShim(unittest.TestCase):
+    CHILD = r'''
+import ctypes, sys
+sys.path.insert(0, sys.argv[1])
+import aes
+# NIST FIPS 197 C.1 (AES-128 ECB)
+assert aes.decrypt(bytes.fromhex('000102030405060708090a0b0c0d0e0f'), bytes.fromhex('69c4e0d86a7b0430d8cdb78070b4c55a')) == bytes.fromhex('00112233445566778899aabbccddeeff')
+# NIST FIPS 197 C.3 (AES-256 ECB)
+assert aes.decrypt(bytes.fromhex('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'), bytes.fromhex('8ea2b7ca516745bfeafc49904b496089')) == bytes.fromhex('00112233445566778899aabbccddeeff')
+# NIST SP 800-38A F.2.1 (AES-128 CBC, 2 blocks)
+iv = bytes.fromhex('000102030405060708090a0b0c0d0e0f')
+ct = bytes.fromhex('7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2')
+pt = bytes.fromhex('6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51')
+assert aes.decrypt(bytes.fromhex('2b7e151628aed2a6abf7158809cf4f3c'), ct, iv=iv) == pt
+assert aes.decrypt(bytes.fromhex('000102030405060708090a0b0c0d0e0f'), b'') == b''
+print('aes ok')
+'''
+
+    def test_aes_ecb_and_cbc_vectors(self):
+        env = dict(os.environ, PYTHONPATH=str(WIN / 'pyshim'))
+        if os.name != 'nt': env['NXW_LINUX'] = '1'
+        r = subprocess.run([sys.executable, '-c', self.CHILD, str(REPO / 'dm/tools')], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('aes ok', r.stdout)
+
+    def test_cccrypt_posix_openssl_dispatch(self):
+        code = r'''
+import ctypes, os
+cc = ctypes.CDLL('/usr/lib/libSystem.B.dylib').CCCrypt
+calls = []
+class FakeLib:
+    EVP_aes_256_cbc = staticmethod(lambda: 0x1234)
+    def EVP_CIPHER_CTX_new(self): return 0x5678
+    def EVP_CIPHER_CTX_free(self, ctx): calls.append(('free', ctx))
+    def EVP_CipherInit_ex(self, ctx, cipher, eng, key, iv, enc):
+        calls.append(('init', cipher, len(key), len(iv), enc)); return 1
+    def EVP_CIPHER_CTX_set_padding(self, ctx, pad):
+        calls.append(('pad', pad)); return 1
+    def EVP_CipherUpdate(self, ctx, out, outl, src, srclen):
+        ctypes.memmove(out, b'P' * srclen, srclen); outl._obj.value = srclen; return 1
+    def EVP_CipherFinal_ex(self, ctx, out, outl):
+        outl._obj.value = 0; return 1
+cc._load_libcrypto = lambda: FakeLib()
+orig_name = os.name
+try:
+    os.name = 'posix'
+    out, moved = ctypes.create_string_buffer(16), ctypes.c_size_t()
+    rc = cc(1, 0, 0, b'K' * 32, 32, b'I' * 16, b'C' * 16, 16, out, 16, ctypes.byref(moved))
+finally:
+    os.name = orig_name
+assert rc == 0 and moved.value == 16 and out.raw == b'P' * 16
+assert ('init', 0x1234, 32, 16, 0) in calls and ('pad', 0) in calls and ('free', 0x5678) in calls
+print('openssl ok')
+'''
+        env = dict(os.environ, PYTHONPATH=str(WIN / 'pyshim'))
+        if os.name != 'nt': env['NXW_LINUX'] = '1'
+        r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('openssl ok', r.stdout)
+
+
+class Mods(unittest.TestCase):
+    def test_parse_ips_and_ips32(self):
+        import mods
+        ips = b'PATCH' + b'\x00\x01\x20' + b'\x00\x04' + b'\x1f\x20\x03\xd5' + b'\x00\x02\x00' + b'\x00\x00' + b'\x00\x03\xaa' + b'EOF'
+        self.assertEqual(mods.parse_ips(ips), [(0x120, b'\x1f\x20\x03\xd5'), (0x200, b'\xaa\xaa\xaa')])
+        ips32 = b'IPS32' + b'\x00\x01\x00\x04' + b'\x00\x02' + b'\xde\xad' + b'EEOF'
+        self.assertEqual(mods.parse_ips(ips32), [(0x10004, b'\xde\xad')])
+        with self.assertRaises(ValueError):
+            mods.parse_ips(b'NOPE!')
+
+    def test_parse_pchtxt(self):
+        import mods
+        text = '''
+@nsobid-AABBCCDD11223344
+@flag offset_shift 0x100
+@enabled
+00000010 1F2003D5 // nop
+00000020 "hi"
+@disabled
+00000030 DEADBEEF
+@stop
+00000040 CAFEBABE
+'''
+        groups = mods.parse_pchtxt(text)
+        self.assertEqual(groups, [('aabbccdd11223344', [(0x110, bytes.fromhex('1f2003d5')), (0x120, b'hi\0')])])
+
+    def test_find_and_overlay_romfs(self):
+        import mods
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            romfs = root / 'romfs'; (romfs / 'data').mkdir(parents=True)
+            (romfs / 'data/a.bin').write_bytes(b'base-a')
+            (romfs / 'data/b.bin').write_bytes(b'base-b')
+            mroot = root / 'mods'
+            (mroot / '01_mod/exefs').mkdir(parents=True)
+            (mroot / '01_mod/exefs/aabb.ips').write_bytes(b'PATCHEOF')
+            (mroot / '01_mod/romfs/data').mkdir(parents=True)
+            (mroot / '01_mod/romfs/data/a.bin').write_bytes(b'mod1-a')
+            (mroot / '02_mod/romfs/data').mkdir(parents=True)
+            (mroot / '02_mod/romfs/data/a.bin').write_bytes(b'mod2-a')
+            (mroot / '02_mod/romfs/data/c.bin').write_bytes(b'mod2-c')
+            patches, rdirs = mods.find(mroot)
+            self.assertEqual([p.name for p in patches], ['aabb.ips'])
+            self.assertEqual(len(rdirs), 2)
+            out = root / 'merged'
+            logs = []
+            mods.overlay_romfs(romfs, rdirs, out, log=logs.append)
+            self.assertEqual((out / 'data/a.bin').read_bytes(), b'mod2-a')
+            self.assertEqual((out / 'data/b.bin').read_bytes(), b'base-b')
+            self.assertEqual((out / 'data/c.bin').read_bytes(), b'mod2-c')
+            # Second call reuses the stamped folder
+            logs.clear()
+            mods.overlay_romfs(romfs, rdirs, out, log=logs.append)
+            self.assertTrue(any('reusing' in m for m in logs))
+
+
+class SdkAutoCuts(unittest.TestCase):
+    def _synth_sdk(self, sym_name=b'_ZN2nn2os6detail20AddressRegionManagerC2Ev', include_align=True):
+        img = bytearray(0x2000)
+        # MOD0 header at 0x80, pointer at offset 4
+        struct.pack_into('<I', img, 4, 0x80)
+        struct.pack_into('<4si', img, 0x80, b'MOD0', 0x100 - 0x80)
+        # Dynamic table at 0x100: DT_SYMTAB (6) -> 0x200, DT_STRTAB (5) -> 0x230, DT_NULL (0)
+        struct.pack_into('<qQqQqQ', img, 0x100, 6, 0x200, 5, 0x230, 0, 0)
+        # Strtab at 0x230: \0 + sym_name + \0
+        img[0x231:0x231 + len(sym_name)] = sym_name
+        # Symtab at 0x200: null sym (24 bytes), then sym #1 at 0x218 pointing to 0x400 (size 0x40)
+        struct.pack_into('<IBBHQQ', img, 0x218, 1, 0, 0, 1, 0x400, 0x40)
+        # Constructor at 0x400: two #0x3fe00000 loads (mov w8, #0x3fe00000; orr w9, wzr, #0x3fe00000)
+        img[0x404:0x408] = bytes.fromhex('08fca752')
+        img[0x410:0x414] = bytes.fromhex('e9230b32')
+        if include_align:
+            # AllocateAddressRegion snippet at 0x450:
+            # mov w8, #0x2000000  (0x52a04008)
+            # lsr x9, x0, #30     (0xd35efc09)
+            # mov w10, #0x40000000 (0x52a8000a)
+            struct.pack_into('<III', img, 0x450, 0x52a04008, 0xd35efc09, 0x52a8000a)
+        return bytes(img)
+
+    def test_finds_node_area_and_alignment_cuts(self):
+        import sdk_auto_cuts
+        cuts = sdk_auto_cuts.find(self._synth_sdk(), 0x1000, log=lambda _: None)
+        self.assertEqual(len(cuts), 3)
+        self.assertEqual((cuts[0][0], cuts[0][1], cuts[0][2]), (0x404, '08fca752', '087ca052'))
+        self.assertEqual((cuts[1][0], cuts[1][1], cuts[1][2]), (0x410, 'e9230b32', '097ca052'))
+        self.assertEqual((cuts[2][0], cuts[2][1], cuts[2][2]), (0x458, '0a00a852', '0a40a052'))
+
+    def test_skips_when_symbol_missing(self):
+        import sdk_auto_cuts
+        cuts = sdk_auto_cuts.find(self._synth_sdk(sym_name=b'_ZN2nn2os5OtherEv'), 0x1000, log=lambda _: None)
+        self.assertEqual(cuts, [])
+
+
+class EmuHelpers(unittest.TestCase):
+    def test_oodle_and_glslc_helpers(self):
+        try:
+            import oodle_emu, glslc_emu
+        except ImportError as e:
+            self.skipTest(f'unicorn not installed: {e}')
+        self.assertEqual(oodle_emu.func_start([0x100, 0x200, 0x350], 0x240), 0x200)
+        self.assertEqual(oodle_emu.func_next([0x100, 0x200, 0x350], 0x200, 0x500), 0x350)
+        self.assertEqual(oodle_emu.func_next([0x100, 0x200, 0x350], 0x350, 0x500), 0x500)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exefs = root / 'extract/v0/ExeFS'; exefs.mkdir(parents=True)
+            (exefs / 'main').write_bytes(b'NSO0')
+            patched = root / 'patched_v0'; patched.mkdir()
+            self.assertEqual(oodle_emu.exefs_for(patched), exefs.resolve())
+            self.assertIsNone(glslc_emu.glslc_module(exefs))
+        self.assertEqual(glslc_emu.fnv(b''), 0xcbf29ce484222325)
+        self.assertEqual(glslc_emu.fnv(b'foobar'), 0x85944171f73967e8)
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

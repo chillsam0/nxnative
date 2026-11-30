@@ -116,26 +116,118 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
     class _NoLib:
         def __getattr__(self, name): raise AttributeError(f'{name} (no process-wide C library on Windows)')
     class _CCCrypt:
-        """CommonCrypto's CCCrypt (uepak.py decrypts Unreal pak indexes with AES-256 ECB through it) on Windows' CNG (bcrypt.dll): AES in ECB mode, decrypt and encrypt, no padding"""
+        """CommonCrypto's CCCrypt (dm/tools/aes.py decrypts Unreal paks and archives with AES-128/192/256 ECB/CBC through it) on Windows CNG (bcrypt.dll) or Linux OpenSSL (libcrypto)."""
         restype = argtypes = None
-        def __call__(self, op, alg, options, key, keylen, iv, data, datalen, out, outlen, moved):
-            if alg != 0 or options not in (0, 2): return -4301   # kCCUnimplemented: only AES (0) in ECB mode (2), unpadded
-            from ctypes import wintypes, byref, c_void_p, c_ulong, create_unicode_buffer
+        _libcrypto = None
+
+        @classmethod
+        def _load_libcrypto(cls):
+            if cls._libcrypto is not None: return cls._libcrypto
+            import ctypes.util
+            names = ['libcrypto.so.3', 'libcrypto.so.1.1', 'libcrypto.so']
+            found = ctypes.util.find_library('crypto')
+            if found and found not in names: names.insert(0, found)
+            for name in names:
+                try:
+                    lib = _CDLL(name)
+                    lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+                    lib.EVP_CIPHER_CTX_new.argtypes = []
+                    lib.EVP_CIPHER_CTX_free.restype = None
+                    lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+                    lib.EVP_CipherInit_ex.restype = ctypes.c_int
+                    lib.EVP_CipherInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+                    lib.EVP_CIPHER_CTX_set_padding.restype = ctypes.c_int
+                    lib.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                    lib.EVP_CipherUpdate.restype = ctypes.c_int
+                    lib.EVP_CipherUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int]
+                    lib.EVP_CipherFinal_ex.restype = ctypes.c_int
+                    lib.EVP_CipherFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+                    cls._libcrypto = lib
+                    return lib
+                except OSError:
+                    continue
+            cls._libcrypto = False
+            return False
+
+        @staticmethod
+        def _set_moved(moved, n):
+            if hasattr(moved, '_obj'): moved._obj.value = n
+            else: moved.value = n
+
+        def _bcrypt(self, op, options, k, iv, src, out, outlen, moved):
+            from ctypes import byref, c_void_p, c_ulong, create_string_buffer, create_unicode_buffer
             bc = ctypes.WinDLL('bcrypt'); h = c_void_p(); hk = c_void_p(); res = c_ulong()
             if bc.BCryptOpenAlgorithmProvider(byref(h), ctypes.c_wchar_p('AES'), None, 0): return -4300
             try:
-                mode = create_unicode_buffer('ChainingModeECB')
-                bc.BCryptSetProperty(h, ctypes.c_wchar_p('ChainingMode'), mode, ctypes.sizeof(mode), 0)
-                k = bytes(key)[:keylen]
+                mode_name = 'ChainingModeECB' if options == 2 else 'ChainingModeCBC'
+                mode = create_unicode_buffer(mode_name)
+                if bc.BCryptSetProperty(h, ctypes.c_wchar_p('ChainingMode'), mode, ctypes.sizeof(mode), 0): return -4300
                 if bc.BCryptGenerateSymmetricKey(h, byref(hk), None, 0, k, len(k), 0): return -4300
-                src = bytes(data)[:datalen]
+                iv_buf, iv_len = (None, 0) if options == 2 else (create_string_buffer(bytes(iv)[:16] if iv is not None else b'\0' * 16, 16), 16)
                 fn = bc.BCryptDecrypt if op == 1 else bc.BCryptEncrypt
-                if fn(hk, src, len(src), None, None, 0, out, outlen, byref(res), 0): return -4300
-                moved._obj.value = res.value if hasattr(moved, '_obj') else res.value
+                if fn(hk, src, len(src), None, iv_buf, iv_len, out, outlen, byref(res), 0): return -4300
+                self._set_moved(moved, res.value)
                 return 0
             finally:
                 if hk: bc.BCryptDestroyKey(hk)
                 bc.BCryptCloseAlgorithmProvider(h, 0)
+
+        def _openssl(self, op, options, k, iv, src, out, outlen, moved):
+            lib = self._load_libcrypto()
+            if not lib: return None
+            mode = 'ecb' if options == 2 else 'cbc'
+            getter = getattr(lib, f'EVP_aes_{len(k) * 8}_{mode}', None)
+            if getter is None: return -4305
+            getter.restype = ctypes.c_void_p; getter.argtypes = []
+            cipher = getter()
+            if not cipher: return -4300
+            ctx = lib.EVP_CIPHER_CTX_new()
+            if not ctx: return -4300
+            try:
+                iv_b = None if options == 2 else (bytes(iv)[:16] if iv is not None else b'\0' * 16)
+                enc = 0 if op == 1 else 1
+                if lib.EVP_CipherInit_ex(ctx, cipher, None, k, iv_b, enc) != 1: return -4300
+                if lib.EVP_CIPHER_CTX_set_padding(ctx, 0) != 1: return -4300
+                buf = ctypes.create_string_buffer(len(src) + 16)
+                n1, n2 = ctypes.c_int(0), ctypes.c_int(0)
+                if lib.EVP_CipherUpdate(ctx, buf, ctypes.byref(n1), src, len(src)) != 1: return -4300
+                if lib.EVP_CipherFinal_ex(ctx, ctypes.byref(buf, n1.value), ctypes.byref(n2)) != 1: return -4300
+                total = n1.value + n2.value
+                if total > outlen: return -4301
+                ctypes.memmove(out, buf, total)
+                self._set_moved(moved, total)
+                return 0
+            finally:
+                lib.EVP_CIPHER_CTX_free(ctx)
+
+        def _py_crypto(self, op, options, k, iv, src, out, outlen, moved):
+            try:
+                from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            except ImportError:
+                return -4305
+            mode = modes.ECB() if options == 2 else modes.CBC(bytes(iv)[:16] if iv is not None else b'\0' * 16)
+            c = Cipher(algorithms.AES(k), mode)
+            worker = c.decryptor() if op == 1 else c.encryptor()
+            res = worker.update(src) + worker.finalize()
+            if len(res) > outlen: return -4301
+            ctypes.memmove(out, res, len(res))
+            self._set_moved(moved, len(res))
+            return 0
+
+        def __call__(self, op, alg, options, key, keylen, iv, data, datalen, out, outlen, moved):
+            if op not in (0, 1) or alg != 0 or options not in (0, 2): return -4305   # kCCUnimplemented: AES (0) in ECB (2) or CBC (0), unpadded
+            k = bytes(key)[:keylen]
+            if len(k) not in (16, 24, 32): return -4300
+            if datalen == 0:
+                self._set_moved(moved, 0)
+                return 0
+            if datalen % 16 or outlen < datalen: return -4301
+            src = bytes(data)[:datalen]
+            if os.name == 'nt':
+                return self._bcrypt(op, options, k, iv, src, out, outlen, moved)
+            rc = self._openssl(op, options, k, iv, src, out, outlen, moved)
+            if rc is not None: return rc
+            return self._py_crypto(op, options, k, iv, src, out, outlen, moved)
     class _LibSystem:
         CCCrypt = _CCCrypt()
     _CDLL = ctypes.CDLL

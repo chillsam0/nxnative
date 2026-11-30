@@ -180,7 +180,11 @@ def main():
             r.skip(pad)
             if time.time() - last > 10: last = time.time(); print(f'  {r.total / 2**30:.1f} GB read, {n} SDK files', flush=True)
     materialize(out, links)
-    bad = [p for p in out.rglob('*') if p.is_file() and p.stat().st_size >= len(CANARY) and is_canary(p.open('rb').read(64), p.stat().st_size)]
+    def _has_canary(p):
+        sz = p.stat().st_size
+        if sz < len(CANARY): return False
+        with p.open('rb') as f: return is_canary(f.read(64), sz)
+    bad = [p for p in out.rglob('*') if p.is_file() and _has_canary(p)]
     if bad: print(f'  WARNING: {len(bad)} files still hold a canary, e.g. {bad[0]}')
     sdks = sorted(p for p in out.iterdir() if p.suffix == '.sdk' and p.is_dir())
     print(f'done in {time.time() - t0:.0f} s: {n} files; SDK folders: {", ".join(p.name for p in sdks) or "none"}')

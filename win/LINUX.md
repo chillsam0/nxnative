@@ -167,4 +167,4 @@ With a free Apple ID, [GetMoreRam](https://github.com/hugeBlack/GetMoreRam) adds
 
 - The builder window (`win/gui.pyw`); `Build-IPA-GUI.bat` is for Windows.
 - Run-time shader captures on the device (Portal, Fire Emblem: Three Houses, Super Mario Galaxy).
-- Encrypted Unreal paks. The shim's AES stand-in uses Windows' CNG, which Linux doesn't have, so these will not work yet.
+- Encrypted Unreal paks: `win/pyshim/sitecustomize.py` now provides a Linux OpenSSL (`libcrypto`, with `cryptography` fallback) AES-128/192/256 ECB/CBC backend for `CCCrypt`, but it has not yet been tested end-to-end against an encrypted Unreal title on Linux.
