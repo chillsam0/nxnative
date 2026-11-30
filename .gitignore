@@ -11,6 +11,8 @@ dm/games/*/cb_extent.tsv
 .coverage
 .coverage.*
 /coverage.json
+# Switch keys: never commit
+*.keys
 # Windows port local build outputs, extracted SDK, and workspace agent skills
 .agents/
 win/build/
