@@ -10,21 +10,16 @@
 import hashlib, re, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'dm/tools'))
+import nso            # canonical NSO/NRO loader: handles uncompressed, LZ4, and ZBIC (flag bit 7, SDK 22+)
 import romfs as rfs   # the RomFS as a folder or as one RomFS image (nx_extract --romfs-image), read alike
 
 
 def nso_image(path):
-    import lz4.block
-    d = Path(path).read_bytes()
-    flags = struct.unpack_from('<I', d, 0xc)[0]
-    segs = [struct.unpack_from('<III', d, 0x10 + i * 0x10) for i in range(3)]
-    csz = struct.unpack_from('<III', d, 0x60)
-    img = bytearray(segs[2][1] + segs[2][2])
-    for i, (fo, mo, sz) in enumerate(segs):
-        raw = d[fo:fo + csz[i]]
-        if flags >> i & 1: raw = lz4.block.decompress(raw, uncompressed_size=sz)
-        img[mo:mo + sz] = raw
-    return bytes(img)
+    return bytes(nso.read(str(path)).image)
+
+
+def is_love(main):
+    return love_shader_lua(nso_image(main)) is not None
 
 
 def love_shader_lua(img):

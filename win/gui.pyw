@@ -154,6 +154,15 @@ def build_cli_args(folder, keys='', is_nup=False, out='', split=False, iml=True,
     return cmd
 
 
+def parse_capture_ipa(msg):
+    """Extract (ipa_path, device_folder, dest_dir) from win/build_ipa_windows.py's device_capture message, or None."""
+    m = re.search(r'Sideload\s+(.+?-capture\.ipa)\s+and run', msg)
+    if not m: return None
+    ipa = m.group(1).strip()
+    m2 = re.search(r'Copy\s+"([^"]+)"\s+to\s+(.+?)\.\s*3\)', msg)
+    return ipa, (m2.group(1) if m2 else ''), (m2.group(2).strip() if m2 else '')
+
+
 def mix(a, b, t): return '#%02x%02x%02x' % tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 def human(n): return f'{n / 2**30:.2f} GB' if n >= 2**30 else f'{n / 2**20:.0f} MB'
 
@@ -321,7 +330,7 @@ class App(tk.Tk):
         self.doctor_results = []
         self._doctor_win = None
         self._doctor_box = None
-        self.proc, self.q, self.out_ipa, self.started, self.n, self.details = None, queue.Queue(), None, 0, 1, False
+        self.proc, self.q, self.out_ipa, self.cap_info, self.started, self.n, self.details = None, queue.Queue(), None, None, 0, 1, False
         self._ttk(); self._build(); self._toggle_details(); self._intro(); self._refresh()
         threading.Thread(target=self._doctor, daemon=True).start()
         self.after(100, self._pump)
@@ -445,6 +454,16 @@ class App(tk.Tk):
         self.res_path = tk.Label(rt, text='', bg='#0f1a15', fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.res_path.pack(fill='x')
         self.res_hint = tk.Label(rt, text='', bg='#0f1a15', fg=FAINT, font=(FONT, 9), anchor='w', justify='left'); self.res_hint.pack(fill='x')
         Ghost(rb, 'Show in folder', self._open_out, bg='#0f1a15').pack(side='right')
+
+        # capture IPA result (runtime-compiled shaders)
+        self.cap_card = Surface(wrap, fill='#1b111c', outline=PINK)
+        cb = self.cap_card.body; cb.configure(bg='#1b111c')
+        tk.Label(cb, text='◈', bg='#1b111c', fg=PINK, font=(FONT_D, 18, 'bold')).pack(side='left', padx=(0, 12))
+        ct = tk.Frame(cb, bg='#1b111c'); ct.pack(side='left', fill='x', expand=True)
+        tk.Label(ct, text='Capture IPA ready — shader capture needed', bg='#1b111c', fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
+        self.cap_path = tk.Label(ct, text='', bg='#1b111c', fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); self.cap_path.pack(fill='x')
+        self.cap_hint = tk.Label(ct, text='', bg='#1b111c', fg=FAINT, font=(FONT, 9), anchor='w', justify='left', wraplength=480); self.cap_hint.pack(fill='x')
+        Ghost(cb, 'Show capture IPA in folder', self._open_capture, bg='#1b111c').pack(side='right', padx=(10, 0))
 
         # details (the log)
         self.det = tk.Frame(wrap, bg=BG)
@@ -666,7 +685,7 @@ class App(tk.Tk):
             for f in self.files:
                 k = Path(f).parent / 'prod.keys'
                 if k.is_file(): self.keys = str(k); break
-        self.result.pack_forget(); self._refresh()
+        self.result.pack_forget(); self.cap_card.pack_forget(); self._refresh()
 
     def _remove(self, i):
         if self.proc: return
@@ -819,7 +838,7 @@ class App(tk.Tk):
         self._clear_log()
         self._write(f'Game folder  {folder}' + ('  (hard links to your files)' if folder != Path(self.files[0]).parent else '') + '\n', 'dim')
         if copied: self._write(f'Copied (another drive, no hard link possible): {", ".join(copied)}\n', 'dim')
-        self.out_ipa, self.started, self.warn = None, time.time(), []
+        self.out_ipa, self.cap_info, self.started, self.warn = None, None, time.time(), []
         env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
         if mods: env['NXW_MODS_DIR'] = str(mods); self._write(f'Mods  {mods}\n', 'dim')
         popen_kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {'start_new_session': True}
@@ -827,7 +846,7 @@ class App(tk.Tk):
             self.proc = subprocess.Popen(cmd, cwd=str(REPO), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                                          text=True, encoding='utf-8', errors='replace', bufsize=1, **popen_kw)
         except OSError as e: messagebox.showerror('Cannot start the build', str(e)); self.proc = None; return
-        self.result.pack_forget()
+        self.result.pack_forget(); self.cap_card.pack_forget()
         self.btn.set('running', 'Starting…', 0.0); self.status.configure(text='', fg=MUTED)
         self.cancel.pack(side='right', padx=(14, 0))
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
@@ -855,7 +874,10 @@ class App(tk.Tk):
                 kind, v = self.q.get_nowait()
                 if kind == 'ev': self._event(v)
                 elif kind == 'line':
-                    if v.strip(): self._write(v + '\n', 'red' if '[RED]' in v or 'Traceback' in v or 'Error' in v else None)
+                    if v.strip():
+                        cap = parse_capture_ipa(v)
+                        if cap: self.cap_info = cap
+                        self._write(v + '\n', 'red' if '[RED]' in v or 'Traceback' in v or 'Error' in v else None)
                 elif kind == 'exit': self._done(v)
                 elif kind == 'doctor': self._doctor_done(v)
         except queue.Empty: pass
@@ -891,6 +913,8 @@ class App(tk.Tk):
             msg = ev.get('msg', '')
             m = re.search(r'done: (.+?\.ipa)\b', msg)
             if m: self.out_ipa = m.group(1)
+            cap = parse_capture_ipa(msg)
+            if cap: self.cap_info = cap
             if '[RED]' in msg: self.warn.append(msg.split('[RED]', 1)[1].strip())
             self._write(msg + '\n', 'red' if '[RED]' in msg else 'dim')
 
@@ -909,6 +933,20 @@ class App(tk.Tk):
                 self.res_path.configure(text=self.out_ipa); self.res_hint.configure(text='Sign and install it with Sideloadly.')
             self.result.pack(fill='x', pady=(14, 0), before=self.det if self.details else None)
             self._write(f'\nIPA ready  →  {self.out_ipa}\n', 'ok')
+            self.after_idle(self._fit_all)
+        elif self.cap_info and Path(self.cap_info[0]).is_file():
+            cap_ipa, dev_dir, dst_dir = self.cap_info
+            self._refresh()
+            self.status.configure(text=f'Capture IPA ready in {int(took) // 60}:{int(took) % 60:02d} — capture shaders on your iPhone, then press Build IPA again', fg=PINK_HI)
+            self.cap_path.configure(text=cap_ipa)
+            if dev_dir and dst_dir:
+                self.cap_hint.configure(text=f'1) Sideload the capture IPA and run to the title screen (~1 min; blank screen is expected).\n2) Copy "{dev_dir}" to {dst_dir}.\n3) Press Build IPA again.')
+            else:
+                self.cap_hint.configure(text='Sideload the capture IPA, copy the captured shader folder beside your game files, then press Build IPA again.')
+            self.cap_card.pack(fill='x', pady=(14, 0), before=self.det if self.details else None)
+            self._write(f'\nCapture IPA ready  →  {cap_ipa}\n', 'pink')
+            self.after_idle(self._fit_all)
+            self.cancelled = False
         else:
             self._refresh()
             last = self.warn[-1] if self.warn else ''
@@ -928,14 +966,21 @@ class App(tk.Tk):
         for r in bad: self._write(f'  • {r["name"]}' + (f' — {r["how"]}' if r.get('how') else '') + '\n', 'red')
         if not self.details: self._toggle_details()
 
-    def _open_out(self):
-        if not (self.out_ipa and Path(self.out_ipa).exists()): return
-        p = Path(self.out_ipa)
+    def _reveal_in_folder(self, path):
+        if not (path and Path(path).exists()): return
+        p = Path(path)
         if os.name == 'nt':
             subprocess.run(['explorer', '/select,', str(p)])
         else:
             opener = shutil.which('xdg-open') or shutil.which('open')
             if opener: subprocess.Popen([opener, str(p.parent)])
+
+    def _open_out(self):
+        self._reveal_in_folder(self.out_ipa)
+
+    def _open_capture(self):
+        if self.cap_info:
+            self._reveal_in_folder(self.cap_info[0])
 
     def _write(self, text, tag=None):
         self.log.configure(state='normal'); self.log.insert('end', text, tag); self.log.see('end'); self.log.configure(state='disabled')

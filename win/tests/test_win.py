@@ -632,6 +632,44 @@ class DoctorAndGui(unittest.TestCase):
                     '--no-show-fps', '--icon', 'D:/icon.png', '--mods', 'D:/Games/Test/mods',
                     '--pso-ios-min', '26.0', '--clean-obj'):
             self.assertIn(tok, cmd)
+        cap = gui.parse_capture_ipa(
+            '[RED] this game compiles shaders only at run time; capture them on your iPhone: '
+            '1) Sideload C:\\Users\\Sam\\Documents\\Well Dweller\\WellDweller-capture.ipa and run until the title screen, wait a minute. '
+            '2) Copy "On My iPhone > Well Dweller (capture) > gl_capture" to C:\\Users\\Sam\\Documents\\Well Dweller. 3) Run the build again.'
+        )
+        self.assertEqual(cap, (
+            r'C:\Users\Sam\Documents\Well Dweller\WellDweller-capture.ipa',
+            'On My iPhone > Well Dweller (capture) > gl_capture',
+            r'C:\Users\Sam\Documents\Well Dweller',
+        ))
+        self.assertIsNone(gui.parse_capture_ipa('[RED] unrelated failure'))
+
+    def test_love_shaders_reads_zbic_nso_via_canonical_loader(self):
+        import love_shaders, zbic
+        # Build a minimal valid ZBIC-compressed NSO0 (flag bit 7 + segment 0/1/2 compressed bits)
+        seg0 = b'\x1f\x20\x03\xd5' * (0x1000 // 4)
+        seg1 = b'not-a-love-game\0' + b'\0' * (0x1000 - 16)
+        seg2 = b'\0' * 0x1000
+        c0 = zbic.compress(seg0)
+        c1 = zbic.compress(seg1)
+        c2 = zbic.compress(seg2)
+        hdr = bytearray(0x100)
+        hdr[0:4] = b'NSO0'
+        struct.pack_into('<I', hdr, 0x0c, (1 << 7) | 0b111)   # ZBIC + all 3 segments compressed
+        fo0 = 0x100
+        fo1 = fo0 + len(c0)
+        fo2 = fo1 + len(c1)
+        struct.pack_into('<III', hdr, 0x10, fo0, 0x0000, len(seg0))
+        struct.pack_into('<III', hdr, 0x20, fo1, 0x1000, len(seg1))
+        struct.pack_into('<III', hdr, 0x30, fo2, 0x2000, len(seg2))
+        struct.pack_into('<III', hdr, 0x60, len(c0), len(c1), len(c2))
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'main'
+            p.write_bytes(bytes(hdr) + c0 + c1 + c2)
+            img = love_shaders.nso_image(p)
+            self.assertEqual(len(img), 0x3000)
+            self.assertIn(b'not-a-love-game', img)
+            self.assertFalse(love_shaders.is_love(p))
 
 
 class SdkAutoCuts(unittest.TestCase):

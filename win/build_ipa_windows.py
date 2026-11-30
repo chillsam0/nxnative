@@ -91,7 +91,7 @@ def _prepare_auto_sdk_cuts(repo, exe_dir, out_json, log=print):
         import struct
         text_end = struct.unpack_from('<III', raw, 0x10)[2]
         img = nso_syms.load(str(sdk_p))
-        if nso_match.resolve(img, text_end, getattr(sdk_mod, 'MATCH_CUTS', {}).get('sdk', [])):
+        if nso_match.resolve(img, text_end, getattr(sdk_mod, 'MATCH_CUTS', {}).get('sdk', []), report=lambda _: None, red=False):
             return None
         import sdk_auto_cuts
         cuts = sdk_auto_cuts.find(img, text_end, log=log)
@@ -286,7 +286,7 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
 
     import love_shaders
     def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=None):
-        if api != 'gl' or msl is not None:
+        if api != 'gl' or msl is not None or not love_shaders.is_love(d / 'ExeFS/main'):
             return device_capture(api, d, patched, work, env, g, up.capture_wanted(g, api), lambda c: up.capture_done(c, api), msl=msl, aoc=aoc)
         out, part = d / 'gl_capture', d / 'gl_capture.partial'
         up.PROG.stage('GL shader reconstruction (LÖVE)')
@@ -294,7 +294,9 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
         try: table = g.table(up.CAPTURES['gl']['table'])
         except Exception: table = None
         r = love_shaders.generate(d / 'ExeFS/main', up.rfs.source(d), part, table, log=up.say)
-        if r is None: return device_capture('gl', d, patched, work, env, g, up.capture_wanted(g, 'gl'), lambda c: up.capture_done(c, 'gl'), aoc=aoc)
+        if r is None:
+            up.PROG.end('not a LÖVE game')
+            return device_capture('gl', d, patched, work, env, g, up.capture_wanted(g, 'gl'), lambda c: up.capture_done(c, 'gl'), aoc=aoc)
         up.rmtree(out); part.rename(out)
         up.PROG.end(f'{len(r[0])} shaders')
         return out

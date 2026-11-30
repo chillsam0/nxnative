@@ -26,20 +26,19 @@ class EmuError(RuntimeError): pass
 
 
 def nso_load(path):
-    """(image with bss, text end, ro offset, data offset): an NSO decompressed into its module layout"""
-    import lz4.block
-    d = Path(path).read_bytes()
-    if d[:4] != b'NSO0': raise EmuError(f'{path}: not an NSO')
-    flags = struct.unpack_from('<I', d, 0xc)[0]
-    segs = [struct.unpack_from('<III', d, 0x10 + i * 0x10) for i in range(3)]
-    csz = struct.unpack_from('<III', d, 0x60)
-    bss = struct.unpack_from('<I', d, 0x3c)[0]
-    img = bytearray(segs[2][1] + segs[2][2] + bss)
-    for i, (fo, mo, sz) in enumerate(segs):
-        raw = d[fo:fo + csz[i]]
-        if flags >> i & 1: raw = lz4.block.decompress(raw, uncompressed_size=sz)
-        img[mo:mo + sz] = raw
-    return img, segs[0][1] + segs[0][2], segs[1][1], segs[2][1]
+    """(image with bss, text end, ro offset, data offset): an NSO decompressed into its module layout (LZ4 and ZBIC)."""
+    import sys
+    dm_tools = str(Path(__file__).resolve().parent.parent / 'dm/tools')
+    if dm_tools not in sys.path: sys.path.insert(0, dm_tools)
+    import nso
+    try:
+        mod = nso.read(str(path))
+    except nso.Error as e:
+        raise EmuError(str(e)) from e
+    img = bytearray(mod.image)
+    if mod.bss: img.extend(b'\0' * mod.bss)
+    segs = mod.segments
+    return img, segs[0][0] + segs[0][1], segs[1][0], segs[2][0]
 
 
 class Module:
