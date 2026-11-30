@@ -268,6 +268,7 @@ def info_plist(bundle_id, name, version, category, show_fps, lang, sdk_ver, sdk_
         'DMLanguage': lang,
         'LSSupportsGameMode': True,
         'GCSupportsControllerUserInteraction': True,
+        'NSBluetoothAlwaysUsageDescription': 'Plays Nintendo Switch 2 controllers over Bluetooth while you hold Sync on one.',
         'GCSupportedGameControllers': [{'ProfileName': 'ExtendedGamepad'}],
         'CADisableMinimumFrameDurationOnPhone': True,
         'UIApplicationSceneManifest': {
@@ -302,7 +303,10 @@ ICONS = [
 def make_icons(src, app):
     try: from PIL import Image
     except ImportError: t('no app icon: Pillow is not installed (pip install pillow); the home-screen icon stays blank'); return False
-    im = Image.open(src).convert('RGB')
+    try:
+        im = Image.open(src).convert('RGB')
+    except Exception as e:
+        die(f'the icon {src} is not an image Pillow can read ({e}): give a JPEG or PNG')
     for name, px in ICONS: im.resize((px, px), Image.LANCZOS).save(app / name, 'PNG')
     t(f'app icon: {src}')
     return True
@@ -368,26 +372,49 @@ def check_program(gm, v, game_id, patched, romfs, msl_ios, gfx, capture=False):
     return prof, mods, gfx, msldir
 
 
-def copy_program_tables(game_id, prof, patched, vnacp, gfx, td, env, capture=False):
+def copy_program_tables(game_id, prof, patched, vnacp, gfx, td, env, capture=False, extra_patched=()):
     gd = prof.dir
     td.mkdir(parents=True, exist_ok=True)
     for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv'):
         for f in patched.glob(pat): shutil.copy2(f, td)
     if (patched / 'nro.tsv').exists(): shutil.copy2(patched / 'nro.tsv', td)
-    need_tables = ('shader_map.tsv',) if gfx in ('vulkan', 'gl') else ('shader_map.tsv', 'c1_full.tsv')
-    for f in need_tables:
-        if capture and not (gd / f).exists(): continue
-        shutil.copy2(gd / f, td)
+    if gfx in ('vulkan', 'gl'):
+        if (gd / 'shader_map.tsv').exists(): shutil.copy2(gd / 'shader_map.tsv', td)
+    else:
+        for f in ('shader_map.tsv', 'c1_full.tsv'):
+            if capture and not (gd / f).exists(): continue
+            shutil.copy2(gd / f, td)
     if gfx == 'nvn':
         if (gd / 'cb_extent.tsv').exists(): shutil.copy2(gd / 'cb_extent.tsv', td)
         else: t(f'no {gd}/cb_extent.tsv: the host copies whole uniform bindings')
         for f in ('shader_pairs.tsv', 'pso_pairs.tsv'):
             if (gd / f).exists(): shutil.copy2(gd / f, td)
-    if (gd / 'pso_manifest.tsv').exists(): shutil.copy2(gd / 'pso_manifest.tsv', td)
-    else: t('no pso_manifest.tsv: no bundled prewarm seed list')
-    t('launcher: ' + py(DM / 'games/settings.py', game_id, patched, vnacp, td / 'launcher.json', env=dict(env, GFXAPI=gfx)))
+    if (gd / 'pso_manifest.tsv.gz').exists(): shutil.copy2(gd / 'pso_manifest.tsv.gz', td)
+    elif (gd / 'pso_manifest.tsv').exists(): shutil.copy2(gd / 'pso_manifest.tsv', td)
+    else: t('no pso_manifest.tsv(.gz): no bundled prewarm seed list')
+    t('launcher: ' + py(DM / 'games/settings.py', game_id, patched, vnacp, td / 'launcher.json', *extra_patched, env=dict(env, GFXAPI=gfx)))
     if vnacp and Path(vnacp).is_file(): shutil.copy2(vnacp, td / 'control.nacp')
     else: t(f'[RED] no control data at {vnacp}: fs::GetCacheStorageMax fails in the app')
+
+
+def probe_metal_tt(gpus, osmin):
+    """Check whether the installed metal-tt supports the requested GPU arch(s) and iOS deployment target before pso_offline.py runs its isolation loop. Returns an error string, or None."""
+    exe = tc.metal_tool('iphoneos', 'metal-tt')
+    if not exe: return 'metal-tt is not installed'
+    with tempfile.TemporaryDirectory() as td:
+        js = Path(td) / 'probe.mtl4-json'
+        js.write_text('{}\n', encoding='utf-8', newline='\n')
+        out = Path(td) / 'probe.mtl4a'
+        for raw in gpus.split(','):
+            g = raw.strip()
+            if not g: continue
+            arch = g if g.startswith('applegpu_') else f'applegpu_{g}'
+            r = subprocess.run(tc.cmd(exe) + ['-arch', arch, '-ios-version-min', osmin, str(js), '-o', str(out)],
+                               capture_output=True, text=True)
+            if r.returncode:
+                msg = (r.stderr or r.stdout or f'exit {r.returncode}').strip().splitlines()[-1]
+                return msg
+    return None
 
 
 def main():
@@ -485,9 +512,10 @@ def main():
     dmres.mkdir()
     if programs:
         (dmres / 'programs.txt').write_text('\n'.join(p[0] for p in programs) + '\n', encoding='utf-8')
+        xp = [p[4] for p in programs]
         for pn, gid, p_prof, _, p_patched, p_romfs, _, p_gfx, _ in programs:
             p_vnacp = vnacp0 if pn == '0' else (p_romfs.parent / 'control.nacp')
-            copy_program_tables(gid, p_prof, p_patched, p_vnacp, p_gfx, dmres / f'p{pn}', env, capture=capture)
+            copy_program_tables(gid, p_prof, p_patched, p_vnacp, p_gfx, dmres / f'p{pn}', env, capture=capture, extra_patched=xp)
         lj = dmres / 'p0/launcher.json'
     else:
         copy_program_tables(game, prof0, patched0, vnacp0, gfx0, dmres, env, capture=capture)
@@ -512,18 +540,26 @@ def main():
             pgk = ','.join(ws)
     gpus = env['DM_PSO_GPUS'] if 'DM_PSO_GPUS' in env else (pgk if p4 == 'on' else 'none')
     if gfx0 == 'nvn' and not capture and gpus and gpus != 'none' and (prof0.dir / 'shader_pairs.tsv').exists():
-        pso = w / 'build/ios/pso/bundle'
-        t(f'pipeline archive for {gpus} (metal-tt; minutes when its inputs changed)')
-        r = subprocess.run(
-            [sys.executable, str(DM / 'gfx/tools/pso_offline.py'), '--game', game, '--msl', str(msl_ios0 / msldir0),
-             '--out', str(pso), '--work', str(w / 'build/ios/pso/work'), '--gpu', gpus]
-            + (['--os-min', env['DM_PSO_IOS_MIN']] if env.get('DM_PSO_IOS_MIN') else []),
-            env=shim_env()
-        )
-        if r.returncode:
-            t('[RED] pipeline archive: pso_offline.py failed; building app without archive (device will build pipeline bases on first start)')
-            shutil.rmtree(pso, ignore_errors=True)
-            pso = None
+        pso_osmin = env.get('DM_PSO_IOS_MIN') or (sdk_ver.split('.')[0] + '.0' if sdk_ver else tc.IOS_DEPLOYMENT)
+        tt_err = probe_metal_tt(gpus, pso_osmin)
+        if tt_err:
+            hint = ''
+            if not env.get('DM_PSO_IOS_MIN') and 'deployment target' in tt_err.lower():
+                hint = ' (Metal Developer Tools for Windows only supports up to iOS 26.x; set DM_PSO_IOS_MIN=26.0 if your device runs iOS 26, or let iOS 27 build bases on first start)'
+            t(f'pipeline archive skipped for {gpus} (iOS {pso_osmin}): {tt_err}{hint}')
+        else:
+            pso = w / 'build/ios/pso/bundle'
+            t(f'pipeline archive for {gpus} (metal-tt, iOS {pso_osmin}; minutes when its inputs changed)')
+            r = subprocess.run(
+                [sys.executable, str(DM / 'gfx/tools/pso_offline.py'), '--game', game, '--msl', str(msl_ios0 / msldir0),
+                 '--out', str(pso), '--work', str(w / 'build/ios/pso/work'), '--gpu', gpus]
+                + (['--os-min', env['DM_PSO_IOS_MIN']] if env.get('DM_PSO_IOS_MIN') else []),
+                env=shim_env()
+            )
+            if r.returncode:
+                t('[RED] pipeline archive: pso_offline.py failed; building app without archive (device will build pipeline bases on first start)')
+                shutil.rmtree(pso, ignore_errors=True)
+                pso = None
     elif gfx0 == 'nvn':
         t('no pipeline archive (' + (f'DM_PSO_GPUS={gpus}' if 'DM_PSO_GPUS' in env else 'profile does not set pso_mtl4 on') + ')')
 
@@ -572,6 +608,14 @@ def main():
     if not icon.exists(): t(f'no app icon ({icon} not found): the home-screen icon stays blank')
 
     pl = info_plist(bundle_id, name, version, prof0.get('app_category'), show_fps, lang, sdk_ver, sdk_build, icons)
+    pl['DMTitleID'] = game
+    if 'DM_PREWARM_UPLOAD_URL' in env:
+        prewarm_url = env['DM_PREWARM_UPLOAD_URL']
+    else:
+        ep = DM / 'services/prewarm-inbox/endpoint.txt'
+        prewarm_url = ep.read_text(encoding='utf-8').strip() if ep.is_file() else ''
+    if gfx0 == 'nvn' and prewarm_url:
+        pl['DMPrewarmUploadURL'] = prewarm_url
     commit = git_commit()
     if commit: pl['DMCommit'] = commit; t(f'source: {commit}')
     if msldir0.startswith('b-'): pl['DMChain'] = msldir0[2:]

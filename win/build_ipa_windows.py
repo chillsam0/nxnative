@@ -145,7 +145,7 @@ def main():
         return type(g)(g.dir)
     up.heap_check = heap_estimate
 
-    def region_skip(repo, d, patched, work, env, logs, g):
+    def region_skip(repo, d, patched, work, env, logs, g, mac_only=False):
         up.PROG.stage('address regions (no Mac host)')
         p = g.dir / 'game.tsv'
         p.write_text(p.read_text(encoding='utf-8') + f'\n# address regions: {time.strftime("%Y-%m-%d")}, not checked (no Mac host on this PC)\n', encoding='utf-8')

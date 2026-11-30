@@ -151,6 +151,41 @@ class PackIpa(unittest.TestCase):
             self.assertEqual(modes['Payload/DmIOS.app/DmIOS'] & 0o777, 0o755)
             self.assertEqual(modes['Payload/DmIOS.app/Info.plist'] & 0o777, 0o644 if os.name == 'nt' else modes['Payload/DmIOS.app/Info.plist'] & 0o777)
 
+    def test_repeat_pack_replaces_existing_ipa_and_idx(self):
+        with tempfile.TemporaryDirectory() as d:
+            app = Path(d) / 'DmIOS.app'; app.mkdir()
+            (app / 'DmIOS').write_bytes(b'\xcf\xfa\xed\xfe')
+            (app / 'Info.plist').write_bytes(b'v1')
+            ipa = Path(d) / 'a.ipa'
+            cmd = [sys.executable, str(REPO / 'dm/ios/tools/pack_ipa.py'), str(ipa), '--exec', 'Payload/DmIOS.app/DmIOS', f'Payload/DmIOS.app={app}']
+            subprocess.run(cmd, check=True, capture_output=True)
+            self.assertTrue((Path(d) / 'a.ipa.idx').is_file())
+            for env, content in ((None, b'v2-plain'), (dict(os.environ, PYTHONPATH=str(WIN / 'pyshim')), b'v3-shimmed')):
+                (app / 'Info.plist').write_bytes(content)
+                r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+                with zipfile.ZipFile(ipa) as z:
+                    self.assertEqual(z.read('Payload/DmIOS.app/Info.plist'), content)
+
+
+class ProbeMetalTT(unittest.TestCase):
+    def test_probe_reports_unsupported_target_and_accepts_supported(self):
+        orig_tool = build_app.tc.metal_tool
+        orig_run = build_app.subprocess.run
+        build_app.tc.metal_tool = lambda sdk, name: Path('metal-tt.exe')
+        def fake_run(args, **kw):
+            ver = args[args.index('-ios-version-min') + 1]
+            if ver == '27.0':
+                return subprocess.CompletedProcess(args, 1, '', "metal-tt.exe: Architectures not supported for deployment target 'iOS 27.0': 'applegpu_g18p'\n")
+            return subprocess.CompletedProcess(args, 0, '', '')
+        build_app.subprocess.run = fake_run
+        try:
+            self.assertIn("iOS 27.0", build_app.probe_metal_tt('g18p', '27.0'))
+            self.assertIsNone(build_app.probe_metal_tt('g18p', '26.0'))
+        finally:
+            build_app.tc.metal_tool = orig_tool
+            build_app.subprocess.run = orig_run
+
 
 class ProcGroupWin(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'Windows proc_group stop_all guard')
@@ -206,6 +241,53 @@ class LinkFilelist(unittest.TestCase):
             build_app.compat_rt_needed = orig_rt
         self.assertEqual(seen['filelist'], [str(o) for o in objs])
         self.assertLess(sum(len(a) + 1 for a in seen['args']), 4096)
+
+
+class BuildAppUpstreamMirrors(unittest.TestCase):
+    def test_info_plist_includes_bluetooth_usage_description(self):
+        pl = build_app.info_plist(
+            'org.nxnative.test', 'Test', '1.0', 'public.app-category.games',
+            False, 'en-US', '26.0', '23A', False,
+        )
+        self.assertIn('NSBluetoothAlwaysUsageDescription', pl)
+        self.assertTrue(pl['NSBluetoothAlwaysUsageDescription'])
+
+    def test_copy_program_tables_prefers_gz_manifest_and_allows_missing_vk_shader_map(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            gd = root / 'profile'; gd.mkdir()
+            patched = root / 'patched'; patched.mkdir()
+            (patched / 'main.fixups.tsv').write_text('', encoding='utf-8')
+            (patched / 'main.gates.tsv').write_text('', encoding='utf-8')
+            (patched / 'main.cuts.tsv').write_text('', encoding='utf-8')
+            (patched / 'main.obs.tsv').write_text('', encoding='utf-8')
+            (gd / 'pso_manifest.tsv').write_text('old', encoding='utf-8')
+            (gd / 'pso_manifest.tsv.gz').write_bytes(b'\x1f\x8bnew')
+            vnacp = root / 'control.nacp'; vnacp.write_bytes(b'nacp')
+            td = root / 'out'
+            prof = type('Prof', (), {'dir': gd})()
+            seen = {}
+            orig_py = build_app.py
+            def fake_py(*args, **kw):
+                seen['py_args'] = args
+                return 'ok'
+            build_app.py = fake_py
+            try:
+                build_app.copy_program_tables('0100', prof, patched, vnacp, 'vulkan', td, {}, extra_patched=[root / 'p1'])
+            finally:
+                build_app.py = orig_py
+            self.assertTrue((td / 'pso_manifest.tsv.gz').is_file())
+            self.assertFalse((td / 'pso_manifest.tsv').exists())
+            self.assertFalse((td / 'shader_map.tsv').exists())
+            self.assertIn(root / 'p1', seen['py_args'])
+
+    def test_region_skip_accepts_mac_only_kwarg(self):
+        import ast
+        src = (WIN / 'build_ipa_windows.py').read_text(encoding='utf-8')
+        tree = ast.parse(src)
+        fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'region_skip')
+        arg_names = [a.arg for a in fn.args.args]
+        self.assertIn('mac_only', arg_names)
 
 
 class DerivedProfileSymlink(unittest.TestCase):
