@@ -141,6 +141,8 @@ static inline int nvn_fstep_same(const nvn_fstep *s) { return s->cref > 0 && s->
 static inline int nvn_fstep_unpaced(const nvn_fstep *s) { return s->urun >= FSTEP_RUN; }
 // Median of n <= FSTEP_GRACE / 2 samples: resists isolated periodic spikes (e.g. every-10th-frame cube map filters) during probe grace and post-grace sampling
 static inline double nvn_fstep_med(const double *a, int n) {
+    if (n <= 0) return 0;
+    if (n > FSTEP_GRACE / 2) n = FSTEP_GRACE / 2;
     double v[FSTEP_GRACE / 2];
     for (int i = 0; i < n; i++) { double x = a[i]; int j = i; while (j > 0 && v[j - 1] > x) { v[j] = v[j - 1]; j--; } v[j] = x; }
     return n & 1 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
