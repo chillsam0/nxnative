@@ -18,12 +18,13 @@
 #import "CloudSaves.h"
 #import "DmGameMenu.h"
 #import "DmRotation.h"
+#include "dm_lan_peers.h"
 #include "save_sync.h"
 
 extern int front_screen_max_fps(void);   // front_ios.m: 40 and 120 fps offered only on 120 Hz screens
 
 @interface DmSetting : NSObject
-@property (copy) NSString *env, *kind, *label, *note, *def, *section, *on, *off;
+@property (copy) NSString *env, *kind, *label, *note, *def, *section, *needs, *on, *off;
 @property (copy) NSArray<NSArray<NSString *> *> *options;   // choice: [value, label]
 @property double min, max, step;
 @property BOOL hasMin, hasMax, hasStep;
@@ -79,7 +80,8 @@ static NSArray<DmSetting *> *load_settings(NSData *data) {
         DmSetting *s = [DmSetting new];
         s.env = json_str(d, @"env"); s.kind = json_str(d, @"kind"); s.label = json_str(d, @"label");
         s.note = json_str(d, @"note"); s.def = json_str(d, @"default");
-        s.section = json_str(d, @"section"); s.on = json_str(d, @"on"); s.off = json_str(d, @"off");
+        s.section = json_str(d, @"section"); s.needs = json_str(d, @"needs");
+        s.on = json_str(d, @"on"); s.off = json_str(d, @"off");
         if (!s.env || !s.kind || !s.label || !s.note || !s.def) return nil;
         if ([d[@"options"] isKindOfClass:NSArray.class]) {
             NSMutableArray *opts = [NSMutableArray array];
@@ -221,6 +223,7 @@ static NSURLSession *prewarm_upload_session(void) {
 }
 
 static NSURLSessionUploadTask *g_prewarm_upload_task = nil;
+static BOOL g_prewarm_upload_in_flight = NO;
 
 static inline BOOL is_hex_lower(uint8_t b) { return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f'); }
 
@@ -282,8 +285,8 @@ static NSString *strip_lib_suffix(NSString *lib, NSString *suffix) {
     return [lib substringToIndex:16];
 }
 
-static NSDictionary<NSString *, NSString *> *load_shader_map(NSURL *url) {
-    NSString *text = [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:nil];
+static NSDictionary<NSString *, NSString *> *load_shader_map_data(NSData *data) {
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if (!text) return nil;
     NSMutableDictionary<NSString *, NSString *> *shaders = [NSMutableDictionary dictionary];
     for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
@@ -354,30 +357,6 @@ static BOOL prewarm_row_matches_map(NSString *line, NSDictionary<NSString *, NSS
     return NO;
 }
 
-static NSData *prewarm_upload_snapshot(NSURL *file, NSURL *shaderMap) {
-    NSDictionary<NSURLResourceKey, id> *vals = [file resourceValuesForKeys:@[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey, NSURLFileSizeKey] error:nil];
-    if (![vals[NSURLIsRegularFileKey] boolValue] || [vals[NSURLIsSymbolicLinkKey] boolValue]) return nil;
-    NSNumber *sz = vals[NSURLFileSizeKey];
-    if (!sz || sz.unsignedIntegerValue < 1 || sz.unsignedIntegerValue > kPrewarmUploadMaxBytes) return nil;
-    NSData *raw = [NSData dataWithContentsOfURL:file];
-    if (!raw || raw.length > kPrewarmUploadMaxBytes) return nil;
-    const uint8_t *bytes = raw.bytes;
-    NSInteger end = -1;
-    for (NSInteger i = (NSInteger)raw.length - 1; i >= 0; i--) if (bytes[i] == '\n') { end = i; break; }
-    if (end <= 0) return nil;
-    NSString *text = [[NSString alloc] initWithBytes:bytes length:(NSUInteger)end encoding:NSASCIIStringEncoding];
-    if (!text) return nil;
-    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
-    for (NSString *ln in lines) if (!prewarm_row_valid(ln)) return nil;
-    NSDictionary<NSString *, NSString *> *shaders = load_shader_map(shaderMap);
-    if (!shaders) return nil;
-    NSMutableArray<NSString *> *filtered = [NSMutableArray array];
-    for (NSString *ln in lines) if (prewarm_row_matches_map(ln, shaders)) [filtered addObject:ln];
-    if (!filtered.count) return nil;
-    NSString *outStr = [NSString stringWithFormat:@"%@\n%@\n", kPrewarmFilteredHeader, [filtered componentsJoinedByString:@"\n"]];
-    return [outStr dataUsingEncoding:NSUTF8StringEncoding];
-}
-
 static NSString *sha256_hex(NSData *data) {
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
@@ -386,23 +365,100 @@ static NSString *sha256_hex(NSData *data) {
     return hex;
 }
 
+static NSDictionary<NSString *, NSString *> *prewarm_load_receipt(NSUserDefaults *defaults) {
+    NSData *raw = [defaults dataForKey:kPrewarmUploadReceipt];
+    if (!raw) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+    if (![obj isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *d = (NSDictionary *)obj;
+    for (NSString *k in @[@"destination", @"captureSHA", @"shaderMapSHA", @"filterVersion", @"payloadSHA"]) {
+        if (![d[k] isKindOfClass:NSString.class]) return nil;
+    }
+    return d;
+}
+
+static void prewarm_save_receipt(NSDictionary<NSString *, NSString *> *value, NSUserDefaults *defaults) {
+    NSData *encoded = [NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
+    if (encoded) [defaults setObject:encoded forKey:kPrewarmUploadReceipt];
+}
+
+static NSData *prewarm_read_capture_file(NSURL *file) {
+    NSDictionary<NSURLResourceKey, id> *vals = [file resourceValuesForKeys:@[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey, NSURLFileSizeKey] error:nil];
+    if (![vals[NSURLIsRegularFileKey] boolValue] || [vals[NSURLIsSymbolicLinkKey] boolValue]) return nil;
+    NSNumber *sz = vals[NSURLFileSizeKey];
+    if (!sz || sz.unsignedIntegerValue < 1 || sz.unsignedIntegerValue > kPrewarmUploadMaxBytes) return nil;
+    NSData *raw = [NSData dataWithContentsOfURL:file];
+    if (!raw || raw.length < 1 || raw.length > kPrewarmUploadMaxBytes) return nil;
+    return raw;
+}
+
+static NSData *prewarm_upload_snapshot_data(NSData *rawCapture, NSData *shaderMapData) {
+    if (!rawCapture || rawCapture.length < 1 || rawCapture.length > kPrewarmUploadMaxBytes) return nil;
+    const uint8_t *bytes = rawCapture.bytes;
+    NSInteger end = -1;
+    for (NSInteger i = (NSInteger)rawCapture.length - 1; i >= 0; i--) if (bytes[i] == '\n') { end = i; break; }
+    if (end <= 0) return nil;
+    NSString *text = [[NSString alloc] initWithBytes:bytes length:(NSUInteger)end encoding:NSASCIIStringEncoding];
+    if (!text) return nil;
+    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+    for (NSString *ln in lines) if (!prewarm_row_valid(ln)) return nil;
+    if (!shaderMapData) return [rawCapture subdataWithRange:NSMakeRange(0, (NSUInteger)end + 1)];
+    NSDictionary<NSString *, NSString *> *shaders = load_shader_map_data(shaderMapData);
+    if (!shaders) return nil;
+    NSMutableArray<NSString *> *filtered = [NSMutableArray array];
+    for (NSString *ln in lines) if (prewarm_row_matches_map(ln, shaders)) [filtered addObject:ln];
+    if (!filtered.count) return nil;
+    NSString *outStr = [NSString stringWithFormat:@"%@\n%@\n", kPrewarmFilteredHeader, [filtered componentsJoinedByString:@"\n"]];
+    NSData *out = [outStr dataUsingEncoding:NSUTF8StringEncoding];
+    if (!out || out.length > kPrewarmUploadMaxBytes) return nil;
+    return out;
+}
+
 static void prewarm_upload_send(NSURL *file, NSURL *destination, NSURL *shaderMap) {
-    if (g_prewarm_upload_task || !prewarm_upload_enabled()) return;
-    NSData *data = prewarm_upload_snapshot(file, shaderMap);
-    if (!data) return;
+    if (g_prewarm_upload_in_flight || g_prewarm_upload_task || !prewarm_upload_enabled()) return;
+    NSData *rawCapture = prewarm_read_capture_file(file);
+    NSData *rawMap = [NSData dataWithContentsOfURL:shaderMap];
+    if (!rawCapture || !rawMap) return;
+    NSString *destKey = destination.absoluteString;
+    NSString *captureSHA = sha256_hex(rawCapture);
+    NSString *shaderMapSHA = sha256_hex(rawMap);
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSDictionary<NSString *, NSString *> *stored = prewarm_load_receipt(defaults);
+    if (stored &&
+        [stored[@"destination"] isEqualToString:destKey] &&
+        [stored[@"captureSHA"] isEqualToString:captureSHA] &&
+        [stored[@"shaderMapSHA"] isEqualToString:shaderMapSHA] &&
+        [stored[@"filterVersion"] isEqualToString:kPrewarmFilteredHeader]) {
+        return;
+    }
+    NSData *data = prewarm_upload_snapshot_data(rawCapture, rawMap);
+    if (!data || !data.length || data.length > kPrewarmUploadMaxBytes) return;
     NSString *digest = sha256_hex(data);
-    if ([[NSUserDefaults.standardUserDefaults stringForKey:kPrewarmUploadReceipt] isEqualToString:digest] || !prewarm_upload_enabled()) return;
+    NSDictionary<NSString *, NSString *> *nextReceipt = @{
+        @"destination": destKey,
+        @"captureSHA": captureSHA,
+        @"shaderMapSHA": shaderMapSHA,
+        @"filterVersion": kPrewarmFilteredHeader,
+        @"payloadSHA": digest,
+    };
+    if (stored && [stored[@"destination"] isEqualToString:destKey] && [stored[@"payloadSHA"] isEqualToString:digest]) {
+        prewarm_save_receipt(nextReceipt, defaults);
+        return;
+    }
+    if (!prewarm_upload_enabled()) return;
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:destination cachePolicy:NSURLRequestUseProtocolCachePolicy timeoutInterval:60];
     req.HTTPMethod = @"POST";
     [req setValue:@"text/tab-separated-values" forHTTPHeaderField:@"Content-Type"];
+    g_prewarm_upload_in_flight = YES;
     NSURLSessionUploadTask *next = [prewarm_upload_session() uploadTaskWithRequest:req fromData:data completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
         dispatch_async(prewarm_upload_queue(), ^{
+            g_prewarm_upload_in_flight = NO;
             g_prewarm_upload_task = nil;
             NSHTTPURLResponse *http = [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil;
             if (!err && http.statusCode == 200 && body) {
                 id obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
                 if ([obj isKindOfClass:NSDictionary.class] && [obj[@"sha256"] isEqualToString:digest]) {
-                    [NSUserDefaults.standardUserDefaults setObject:digest forKey:kPrewarmUploadReceipt];
+                    prewarm_save_receipt(nextReceipt, defaults);
                 }
             }
         });
@@ -623,11 +679,34 @@ static void prewarm_manifest_update(void (^completion)(NSString *status)) {
 @interface DmLauncherModel : NSObject
 @property (strong) NSArray<DmSetting *> *settings;
 @property (strong) NSArray<NSString *> *sections;
-@property (strong) NSSet<NSString *> *fromFile;
+@property (strong) NSSet<NSString *> *fixed;
+@property (strong) NSSet<NSString *> *fromLaunch;
+@property BOOL ignoreSaved;
 @property (strong) NSMutableDictionary<NSString *, NSString *> *values;
 @end
 
 static DmLauncherModel *g_menu_model = nil;
+
+static void lan_play_enable(void) {
+    dm_lan_apply_saved_peers();
+    dm_lan_discovery_start();
+}
+
+static void lan_play_follow(DmLauncherModel *m) {
+    BOOL on = [m.values[@"DM_NETWORK"] isEqualToString:@"lan"];
+    if (on) {
+        if (![m.fixed containsObject:@"DM_NETWORK"]) setenv("DM_NETWORK", "lan", 1);
+        lan_play_enable();
+    } else {
+        if (![m.fixed containsObject:@"DM_NETWORK"]) setenv("DM_NETWORK", "off", 1);
+        dm_lan_discovery_stop();
+    }
+}
+
+static void lan_play_finish(void) {
+    const char *v = getenv("DM_NETWORK");
+    if (v && !strcmp(v, "lan")) lan_play_enable();
+}
 
 @implementation DmLauncherModel
 - (instancetype)initWith:(NSArray<DmSetting *> *)settings {
@@ -637,27 +716,49 @@ static DmLauncherModel *g_menu_model = nil;
     NSMutableArray *secs = [NSMutableArray array];
     for (DmSetting *s in settings) if (![secs containsObject:s.sectionTitle]) [secs addObject:s.sectionTitle];
     _sections = secs;
-    NSString *keys = NSProcessInfo.processInfo.environment[@"DM_ENV_FILE_KEYS"] ?: @"";
-    NSMutableSet *ff = [NSMutableSet set];
-    for (NSString *k in [keys componentsSeparatedByString:@" "]) if (k.length) [ff addObject:k];
-    _fromFile = ff;
+    NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
+    NSMutableSet *fl = [NSMutableSet set];
+    for (NSString *k in [(env[@"DM_ENV_LAUNCH_KEYS"] ?: @"") componentsSeparatedByString:@" "]) if (k.length) [fl addObject:k];
+    NSMutableSet *fx = [fl mutableCopy];
+    for (NSString *k in [(env[@"DM_ENV_FILE_KEYS"] ?: @"") componentsSeparatedByString:@" "]) if (k.length) [fx addObject:k];
+    _fromLaunch = fl;
+    _fixed = fx;
+    _ignoreSaved = [env[@"DM_SAVED_CHOICES"] isEqualToString:@"0"];
+    if (_ignoreSaved) fprintf(stderr, "launcher: saved choices ignored (DM_SAVED_CHOICES=0)\n");
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     for (DmSetting *s in settings) {
-        NSString *envv = NSProcessInfo.processInfo.environment[s.env];
-        if ([ff containsObject:s.env] && envv) { _values[s.env] = envv; continue; }
-        NSString *saved = [ud stringForKey:[@"launcher." stringByAppendingString:s.env]];
-        _values[s.env] = (saved && [s accepts:saved]) ? saved : s.def;
+        NSString *envv = env[s.env];
+        if ([fx containsObject:s.env] && envv) { _values[s.env] = envv; continue; }
+        if (!_ignoreSaved) {
+            id raw = [ud objectForKey:[@"launcher." stringByAppendingString:s.env]];
+            NSString *saved = [raw isKindOfClass:NSString.class] ? (NSString *)raw : nil;
+            _values[s.env] = (saved && [s accepts:saved]) ? saved : s.def;
+        } else {
+            _values[s.env] = s.def;
+        }
     }
     return self;
 }
+- (BOOL)visible:(DmSetting *)s {
+    if (!s.needs.length) return YES;
+    NSRange eq = [s.needs rangeOfString:@"="];
+    if (eq.location == NSNotFound) return YES;
+    NSString *key = [s.needs substringToIndex:eq.location];
+    NSString *want = [s.needs substringFromIndex:eq.location + 1];
+    NSString *cur = self.values[key];
+    return cur ? [cur isEqualToString:want] : YES;
+}
 - (NSArray<DmSetting *> *)inSection:(NSString *)sec {
-    return [self.settings filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(DmSetting *s, NSDictionary *b) { return [s.sectionTitle isEqualToString:sec]; }]];
+    return [self.settings filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(DmSetting *s, NSDictionary *b) {
+        return [s.sectionTitle isEqualToString:sec] && [self visible:s];
+    }]];
 }
 - (NSString *)value:(DmSetting *)s { return self.values[s.env] ?: s.def; }
-- (BOOL)locked:(DmSetting *)s { return s.disabled || [self.fromFile containsObject:s.env]; }
+- (BOOL)locked:(DmSetting *)s { return s.disabled || [self.fixed containsObject:s.env]; }
 - (NSString *)note:(DmSetting *)s {
-    if (s.disabled || ![self.fromFile containsObject:s.env]) return s.note;
-    return [NSString stringWithFormat:@"%@Set by an env file", s.note.length ? [s.note stringByAppendingString:@" · "] : @""];
+    if (s.disabled || ![self.fixed containsObject:s.env]) return s.note;
+    NSString *src = [self.fromLaunch containsObject:s.env] ? @"Set by the launch environment" : @"Set by an env file";
+    return [NSString stringWithFormat:@"%@%@", s.note.length ? [s.note stringByAppendingString:@" · "] : @"", src];
 }
 - (double)rangeValue:(DmSetting *)s {
     NSString *v = [self value:s]; NSScanner *sc = [NSScanner scannerWithString:v]; double d;
@@ -670,24 +771,27 @@ static DmLauncherModel *g_menu_model = nil;
     return cur;
 }
 - (BOOL)changed {
-    for (DmSetting *s in self.settings) if (!s.disabled && ![self.fromFile containsObject:s.env] && ![s isDefault:[self value:s]]) return YES;
+    for (DmSetting *s in self.settings) if (!s.disabled && ![self.fixed containsObject:s.env] && ![s isDefault:[self value:s]]) return YES;
     return NO;
 }
 - (void)choose:(DmSetting *)s value:(NSString *)v {
     if ([self locked:s]) return;
     self.values[s.env] = v;
-    NSString *key = [@"launcher." stringByAppendingString:s.env];
-    if ([s isDefault:v]) [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
-    else [NSUserDefaults.standardUserDefaults setObject:v forKey:key];
+    if (!self.ignoreSaved) {
+        NSString *key = [@"launcher." stringByAppendingString:s.env];
+        if ([s isDefault:v]) [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
+        else [NSUserDefaults.standardUserDefaults setObject:v forKey:key];
+    }
     setenv(s.env.UTF8String, v.UTF8String, 1);
 }
 - (void)reset {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     for (DmSetting *s in self.settings) {
-        [ud removeObjectForKey:[@"launcher." stringByAppendingString:s.env]];
-        if (![self.fromFile containsObject:s.env]) self.values[s.env] = s.def;
+        if (!self.ignoreSaved) [ud removeObjectForKey:[@"launcher." stringByAppendingString:s.env]];
+        if (![self.fixed containsObject:s.env]) self.values[s.env] = s.def;
     }
     if (self.values[@"DM_ROTATION"]) dm_rotation_set(self.values[@"DM_ROTATION"].UTF8String);
+    lan_play_follow(self);
     fprintf(stderr, "launcher: settings reset to the game's defaults\n");
 }
 - (void)apply {
@@ -695,16 +799,22 @@ static DmLauncherModel *g_menu_model = nil;
     for (DmSetting *s in self.settings) {
         NSString *v = [self value:s], *key = [@"launcher." stringByAppendingString:s.env];
         if (s.disabled) continue;
-        if ([self.fromFile containsObject:s.env]) { fprintf(stderr, "launcher: %s kept at %s (env file)\n", s.env.UTF8String, v.UTF8String); continue; }
+        if ([self.fixed containsObject:s.env]) {
+            fprintf(stderr, "launcher: %s kept at %s (%s)\n", s.env.UTF8String, v.UTF8String,
+                    [self.fromLaunch containsObject:s.env] ? "launch environment" : "env file");
+            continue;
+        }
         BOOL def = [s isDefault:v];
-        if (def) [ud removeObjectForKey:key]; else [ud setObject:v forKey:key];
+        if (!self.ignoreSaved) {
+            if (def) [ud removeObjectForKey:key]; else [ud setObject:v forKey:key];
+        }
         setenv(s.env.UTF8String, v.UTF8String, 1);
         fprintf(stderr, "launcher: %s=%s%s\n", s.env.UTF8String, v.UTF8String, def ? "" : " (changed)");
     }
 }
 - (void)applySaved {
     for (DmSetting *s in self.settings) {
-        if (s.disabled || [self.fromFile containsObject:s.env]) continue;
+        if (s.disabled || [self.fixed containsObject:s.env]) continue;
         NSString *v = [self value:s];
         setenv(s.env.UTF8String, v.UTF8String, 1);
     }
@@ -726,7 +836,7 @@ static NSString *game_menu_text(NSInteger idx, NSString *english) {
 
 static UIMenuElement *game_menu_row(DmLauncherModel *m, DmSetting *s) {
     NSString *now = [m value:s];
-    BOOL fixed = [m.fromFile containsObject:s.env];
+    BOOL fixed = [m.fixed containsObject:s.env];
     UIMenuElementAttributes attrs = fixed ? UIMenuElementAttributesDisabled : 0;
     NSString *fixedText = game_menu_text(3, @"Set in env.txt");
     if ([s.kind isEqualToString:@"toggle"]) {
@@ -834,8 +944,10 @@ static UIStackView *label_stack(NSString *title, NSString *note, BOOL locked) {
     return st;
 }
 
+static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
+
 // ---- Settings table view controller ----
-@interface DmSettingsVC : UITableViewController <UIDocumentPickerDelegate>
+@interface DmSettingsVC : UITableViewController <UIDocumentPickerDelegate, UITextFieldDelegate>
 @property (strong) DmLauncherModel *m;
 @property (strong) NSTimer *timer;
 @property (strong) UILabel *memory;
@@ -843,6 +955,7 @@ static UIStackView *label_stack(NSString *title, NSString *note, BOOL locked) {
 @property BOOL cloudStale;
 @property (copy) NSString *prewarmStatus;
 @property BOOL prewarmUpdating;
+@property (copy) NSString *lanPeersText;
 @end
 
 @implementation DmSettingsVC
@@ -851,11 +964,33 @@ static UIStackView *label_stack(NSString *title, NSString *note, BOOL locked) {
     self.cloudFolder = dm_cloud_saves_path(&stale) ?: @"";
     self.cloudStale = stale;
 }
+- (void)loadLanPeersText {
+    BOOL locked = [self.m.fixed containsObject:@"DM_LAN_PEERS"];
+    const char *envv = getenv("DM_LAN_PEERS");
+    if (locked || self.m.ignoreSaved) {
+        self.lanPeersText = (envv && *envv) ? @(envv) : @"";
+    } else {
+        id raw = [NSUserDefaults.standardUserDefaults objectForKey:@"launcher.DM_LAN_PEERS"];
+        self.lanPeersText = [raw isKindOfClass:NSString.class] ? (NSString *)raw : @"";
+    }
+}
+- (NSArray *)itemsInSection:(NSInteger)sec {
+    NSMutableArray *rows = [NSMutableArray array];
+    for (DmSetting *s in [self.m inSection:self.m.sections[sec]]) {
+        [rows addObject:s];
+        if ([s.env isEqualToString:@"DM_NETWORK"] && [self.m.values[@"DM_NETWORK"] isEqualToString:@"lan"]) {
+            [rows addObject:kLanPeersRowMarker];
+        }
+    }
+    return rows;
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     [self refreshCloud];
+    [self loadLanPeersText];
     self.prewarmStatus = prewarm_manifest_installed_summary() ?: kPrewarmManifestDefaultDetail;
     self.tableView.backgroundColor = UIColor.clearColor;
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
     self.tableView.rowHeight = UITableViewAutomaticDimension; self.tableView.estimatedRowHeight = 56;
     __weak DmSettingsVC *w = self;
     self.timer = [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *t) {
@@ -870,14 +1005,14 @@ static UIStackView *label_stack(NSString *title, NSString *note, BOOL locked) {
 - (NSInteger)memSection { return self.m.sections.count + (self.hasPrewarm ? 3 : 2); }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return self.m.sections.count + (self.hasPrewarm ? 4 : 3); }
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)sec {
-    if (sec < (NSInteger)self.m.sections.count) return (NSInteger)[self.m inSection:self.m.sections[sec]].count;
+    if (sec < (NSInteger)self.m.sections.count) return (NSInteger)[self itemsInSection:sec].count;
     if (sec == self.cloudSection) return self.cloudFolder.length ? 2 : 1;
     if (sec == self.prewarmSection) return (prewarm_manifest_available() ? 1 : 0) + (prewarm_upload_available() ? 1 : 0);
     if (sec == self.resetSection) return 1;
     return 2;
 }
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)sec {
-    if (sec < (NSInteger)self.m.sections.count) return self.m.sections[sec];
+    if (sec < (NSInteger)self.m.sections.count) return [self itemsInSection:sec].count ? self.m.sections[sec] : nil;
     if (sec == self.cloudSection) return @"Cloud saves";
     return nil;
 }
@@ -1009,7 +1144,37 @@ static UIStackView *label_stack(NSString *title, NSString *note, BOOL locked) {
         return c;
     }
 
-    DmSetting *s = [self.m inSection:self.m.sections[ip.section]][ip.row];
+    id rowItem = [self itemsInSection:ip.section][ip.row];
+    if ([rowItem isEqual:kLanPeersRowMarker]) {
+        BOOL locked = [self.m.fixed containsObject:@"DM_LAN_PEERS"];
+        UIStackView *lab = label_stack(@"Players on this network",
+            @"Addresses of the other players, separated by commas, when they do not appear on their own. Each must be on this Wi-Fi or Ethernet.",
+            locked);
+        UITextField *tf = [UITextField new];
+        tf.translatesAutoresizingMaskIntoConstraints = NO;
+        tf.borderStyle = UITextBorderStyleRoundedRect;
+        tf.placeholder = @"192.168.0.101, 192.168.0.102";
+        tf.text = self.lanPeersText ?: @"";
+        tf.enabled = !locked;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        tf.returnKeyType = UIReturnKeyDone;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+        tf.delegate = self;
+        [tf addTarget:self action:@selector(lanPeersChanged:) forControlEvents:UIControlEventEditingChanged];
+        [v addSubview:lab]; [v addSubview:tf];
+        [NSLayoutConstraint activateConstraints:@[
+            [lab.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [lab.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+            [lab.topAnchor constraintEqualToAnchor:g.topAnchor],
+            [tf.topAnchor constraintEqualToAnchor:lab.bottomAnchor constant:8],
+            [tf.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [tf.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+            [tf.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
+            [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]]];
+        return c;
+    }
+
+    DmSetting *s = (DmSetting *)rowItem;
     BOOL locked = [self.m locked:s];
     NSInteger tag = [self.m.settings indexOfObject:s];
     UIStackView *lab = label_stack(s.label, [self.m note:s], locked);
@@ -1093,6 +1258,12 @@ static UIStackView *label_stack(NSString *title, NSString *note, BOOL locked) {
     [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:self.cloudSection] withRowAnimation:UITableViewRowAnimationNone];
 }
 
+- (BOOL)hasDependentSettings:(NSString *)env {
+    if ([env isEqualToString:@"DM_NETWORK"]) return YES;
+    NSString *prefix = [env stringByAppendingString:@"="];
+    for (DmSetting *other in self.m.settings) if ([other.needs hasPrefix:prefix]) return YES;
+    return NO;
+}
 - (UIMenu *)menuFor:(DmSetting *)s button:(UIButton *)b {
     NSMutableArray *items = [NSMutableArray array];
     NSString *cur = [self.m value:s];
@@ -1102,6 +1273,11 @@ static UIStackView *label_stack(NSString *title, NSString *note, BOOL locked) {
             DmSettingsVC *me = w; if (!me) return;
             me.m.values[s.env] = o[0];
             if ([s.env isEqualToString:@"DM_ROTATION"]) dm_rotation_set(((NSString *)o[0]).UTF8String);
+            if ([s.env isEqualToString:@"DM_NETWORK"]) lan_play_follow(me.m);
+            if ([me hasDependentSettings:s.env]) {
+                [me.tableView reloadData];
+                return;
+            }
             UIButtonConfiguration *cfg = wb.configuration; cfg.title = o[1]; wb.configuration = cfg;
             wb.menu = [me menuFor:s button:wb];
             [me refreshReset];
@@ -1121,7 +1297,22 @@ static UIStackView *label_stack(NSString *title, NSString *note, BOOL locked) {
     pct.text = [self.m percentage:s]; sl.accessibilityValue = pct.text;
 }
 - (void)slidEnd:(UISlider *)sl { [self refreshReset]; }
-- (void)toggled:(UISwitch *)sw { DmSetting *s = self.m.settings[sw.tag]; self.m.values[s.env] = sw.on ? s.onValue : s.offValue; [self refreshReset]; }
+- (void)toggled:(UISwitch *)sw {
+    DmSetting *s = self.m.settings[sw.tag];
+    self.m.values[s.env] = sw.on ? s.onValue : s.offValue;
+    if ([self hasDependentSettings:s.env]) [self.tableView reloadData];
+    else [self refreshReset];
+}
+- (void)lanPeersChanged:(UITextField *)tf {
+    if ([self.m.fixed containsObject:@"DM_LAN_PEERS"]) return;
+    NSString *val = tf.text ?: @"";
+    self.lanPeersText = val;
+    if (!self.m.ignoreSaved) [NSUserDefaults.standardUserDefaults setObject:val forKey:@"launcher.DM_LAN_PEERS"];
+    if (!val.length) unsetenv("DM_LAN_PEERS");
+    else setenv("DM_LAN_PEERS", val.UTF8String, 1);
+    dm_lan_apply_saved_peers();
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)tf { [tf resignFirstResponder]; return YES; }
 - (void)prewarmUploadToggled:(UISwitch *)sw { prewarm_upload_set_enabled(sw.on); }
 @end
 
@@ -1144,6 +1335,7 @@ static UIImage *app_icon(void) {
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    lan_play_follow(self.m);
     NSString *rot = self.m.values[@"DM_ROTATION"];
     if (rot) dm_rotation_set(rot.UTF8String);
 }
@@ -1291,6 +1483,7 @@ bool dm_show_launcher(void *view_controller, void (*done)(void)) {
         if (started || !wvc) return;
         started = YES;
         [model apply];
+        lan_play_finish();
         [wvc dismissViewControllerAnimated:NO completion:^{ done(); }];
     };
     [parent presentViewController:vc animated:NO completion:nil];

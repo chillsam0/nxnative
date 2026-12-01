@@ -4,6 +4,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ## Textures and formats
 
+### Streamed textures kept stale in sampled descriptor pools
+
+- **Symptom:** bright magenta patches on block-compressed materials persist after the game streams valid texture data into memory.
+- **Cause:** the sampled descriptor pool cached a Metal resource ID from the first upload. CPU writes changed the texture's storage without changing its descriptor, so the next pool lookup could keep returning the old resource ID without checking the dirty pages.
+- **Fix:** at submission start, check the dirty pages of CPU-backed textures already in sampled pool tables. Send changed textures through the existing serial notes and texture re-upload path. Updated tables go into another buffer, so earlier draws keep the texture they were encoded to read.
+- **Check:** `t_pool_replay` covers a CPU write through a mapped pool, two descriptor IDs naming the same texture, unchanged registration, and the earlier table retaining its original IDs.
+- **Found on:** [Wolfenstein II: The New Colossus](../../dm/games/01009040091E0000/README.md).
+
 ### Direct compute dispatches with an empty grid
 
 - **Symptom:** a direct zero-sized grid changes replay state or reaches Metal's invalid empty-grid dispatch API.
@@ -192,6 +200,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md#files-and-shaders) (four shaders, 3,813 draws in a run to the diner). The same red line is recorded on [FINAL FANTASY RESONANCE](../../dm/games/0100606026F12000/README.md), [ROMANCE OF THE THREE KINGDOMS 8 REMAKE](../../dm/games/0100C2A01A730000/README.md), [Luigi's Mansion 3](../../dm/games/0100DCA0064A6000/README.md) and [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md), none of them run with this rule.
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_cube_placeholder` also covers a 2D texture and one- and five-layer 2D arrays in a `texture3d` argument: an unselected fallback leaves the real volume's output alone, a selected one reads zero.
 
+### A 3D texture in a 2D array slot binds the zero 2D array
+
+- **Symptom:** `[RED] texture type mismatch: shader … declares slot … as Metal type 3, texture ID … is type 7 … bound as is`.
+- **Cause:** a game can leave a 3D texture bound in a slot its shader declares as `texture2d_array`, and Metal cannot create a `texture2d_array` view of a 3D texture. In Ocarina of Time, UI merge shaders leave a 3D volume bound in slot 7 while an active branch skips sampling it. What the Switch reads if that 3D descriptor is sampled through a 2D-array instruction is not known.
+- **Fix:** `tex_fit_view` handles pure `fit_layers` view creation and returns `nil` when no view bridges the types; handle-array callers (`htab_gpu`, `TEXU` array, `TEXD`, `TEXA`) call `tex_fit_view` directly so unbridgeable elements (including 2D in 3D and 3D in 2D array) take the caller's own typed zero resource without being marked real. Single-slot `tex_fit` calls `tex_fit_view` and, for supported unbridgeable pairs (2D/short-array in cube, 2D/2D-array in 3D, and 3D in 2D array), binds a zero texture of the shader's declared pixel class (`dpf`) and logs the first case (`2D array binding fallback`).
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#open): UI merge shader `9b310b3349825e9a` (plus `c0aff0eee66cda0f` and `09ab31c69af710c9` reported in [PR #2311](https://github.com/seedds/nxnative/pull/2311)) at slot 7.
+- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_cube_placeholder` covers a 3D descriptor in a `texture2d_array` slot on the GPU under Metal API validation (unselected branch preserves the real volume's output, selected branch reads zero), typed integer fallbacks (`uint` / `sint`) across 2D-array, cube and 3D slots, and `tex_fit_view` returning `nil` for handle-array callers.
+
 ### Multisample texture slots
 
 - **Symptom:** `[RED] texture type mismatch: shader … declares slot … as Metal type 2, texture ID … is type 4 (NVN target 5, …); bound as is`, for a shader whose MSL declares the slot `texture2d_ms`.
@@ -375,6 +391,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** reduction samplers filter mips linearly (`samp_by_id`): at the integer LODs reductions are used with, that is the same level.
 - **Found on:** [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md): its depth pyramid is built with a min-reduction sampler (`SamplerBuilderSetReductionFilter 1`; `151607c7a92386cc` samples the level above at an explicit LOD).
 
+### Raised anisotropy on single-level textures
+
+- **Symptom:** with **Texture filtering** at 8x or 16x (`DM_NVN_ANISO`), Stray's shaded areas turned red: shadowed walls, pipes and ground in the first playable scene were bright red where the Switch shows rust and moss. 4x and **Game default** were clean. No `[RED]` line.
+- **Cause:** a sampler is separate from the textures it reads, and the floor raised every linear sampler with mips. Unreal Engine 4 reads its lookup tables, render targets and atlases through one bilinear clamp sampler. These textures have a single mip level, so anisotropy has no finer level to pick. It only spreads the taps along the footprint's long axis: an Apple M4 compute test with explicit gradients changed reads of one-level 2D textures at 2x and more. Stray's colour grading pass (`f5ef7e64e247a7b9`) builds its 32³ table from the 256×16 strip of an unwrapped 16³ table, and the strip tile follows the graded blue channel. Neighbouring pixels jump a tile (16 texels), so at 8x / 16x the taps mixed neighbouring tiles. The table came out wrong, and the tonemap (`92eb440c4b6be8de`) passed it to the whole picture: a pass-by-pass comparison of the frame's render targets against 4x showed the jump only in the final picture, red +13 / 255 on average. Boosting only that sampler (ID 257) reproduced it; boosting the three others did not.
+- **Fix:** a raised sampler also keeps a Metal state at the game's own anisotropy (`samp_by_id`, `g_sview_g`), and a matching game-anisotropy border twin (`g_sview_wg`) when it also emulates a custom border colour so `r + (w − r)·k` never mixes raised and game anisotropy. `treg_t.view_nl` caches each view's mip count (with descriptor fallback in `treg_levels`, zero Obj-C messages and no lazy texture creation). At bind time, every sampler binding whose paired texture view is known and has one mip level (`nvn_aniso.h nvn_aniso_tex`) takes the game's state: `SAMPT`, `SAMP`, single and array `SAMPU`, `SAMPI` (via `nvn_refl.m` `nvn_rbind.ptex`, including border twins), driver-table `SAMPA`, uniform-buffer handle tables `SAMPH` (`htab_gpu`), combined-handle `SAMPD` slots, and `draw_tex`. Only GPU-indexed sampler pools (`SAMPP`) and separate-slot `SAMPD` keep the raised state. The log names the first shaders this applies to (`DM_NVN_ANISO: shader … reads a single-level texture through sampler …`).
+- **Check:** `t_aniso` (`nvn_aniso_tex`), `t_refl` (`ptex` pairing across `SAMP`, `SAMPU`, `SAMPI`, `TEXA` and border twins), and `check_t_aniso_replay` (replay encoding across all binding kinds plus a GPU explicit-gradient LUT-strip test through `SAMP` and `SAMPA` at `DM_NVN_ANISO=16` and `0`). Stray at 16x on an Apple M4: the final picture's mean red 64.7 against 66.4 at 4x (77.1 before), ground detail kept (mean gradient of the base colour target 7.29, against 7.24 before and 7.21 at 4x), 59.6 fps, no `[RED]` line.
+- **Found on:** [Stray](../../dm/games/010075101EF84000/README.md) (Apple M4, macOS 27.2).
+
 ### Sampler LOD bias
 
 - **Symptom:** textures a mip level sharper or blurrier than on the Switch where the game biases its sampler; in the Vulkan layer, a red line `sampler LOD bias … not implemented`.
@@ -473,6 +497,22 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** Monster Jam Steel Titans 2 (`010051B0131F0000`, update 1.0.2), copies: the landscape's runtime virtual texture renders 264x264 tiles, compresses them to 66x66 RGBA32UI blocks and copies them into a 1386x1386 RGBA32UI texture at the storage of each of its two 5544x5544 BC3 tile caches; the arena floor was black. With the copy fix, on the Mac the caches went from all zero to about 530,000 of their 1.92 million blocks with colour and the floor shows its dirt, tracks and ramps, with no new red line; on an iPhone (deferred encoding on) the copy runs at the arena with no stop, crash or GPU stall, at 30 fps. [DRAGON BALL: Sparking! ZERO](../../dm/games/010035F022078000/README.md), copies into its BC3 tile caches the same way. [Mortal Kombat 11](../../dm/games/0100F2200C984000/README.md) (v1703936, main build `4f7ab1a3eefc7eb20413936e8e37c2e9`), image stores: `BC3CompressTexture` (`main+0xa98960`) dispatches shader `db4c650ed89c46ac`, which writes a 320x270 RGBA32UI image over a 1280x1080 BC3 character portrait; character selection showed colourful static. A contributor's Mac run (Apple M2) with an earlier image-store fix showed the portraits clear (PR #2802).
 - **Check:** `dm/gfx/tests/t_bc_alias.m` under Metal validation (65 checks): a copy into an RGBA32UI alias with no texture lands in the BC3 texture's blocks, makes the alias no texture and is counted, and a second one lands through the reused staging buffer; a copy into a texture over other storage leaves the BC3 texture as it was; an image store into the alias (through `image_prepare` and `bcp_flush`) fills the alias from the BC3 texture first and reaches its blocks byte for byte; a copy into the BC3 texture reaches the alias's texels in its region only; a later store into part of the alias keeps the BC3 copy's blocks; a read-only image binding copies nothing; an image handle relative to the execution pool's base finds the alias; a render pass that clears the alias reaches the BC3 texture when it ends; a registration that changes texture leaves the pair; a second alias made after the BC3 texture was written holds its blocks; an upload into the BC3 texture reaches the alias; a texture clear and a scissored zero clear of the alias reach the BC3 texture's blocks in their regions only. With `DM_NVN_BC_ALIAS=0`, 23 checks fail.
 - **Open:** the upload batch's fills read the other side as the replay's earlier segments left it: a side made and only read in the segment that wrote the other side, before it, reads what the side held before that write (the side's first write fills it again in order, `bcp_before`). Image stores into a texture that has no pair are still not written into storage the CPU can read; a pair's are, through its copy. Not run on an iPhone.
+
+### Cubemap lighting lost through an uncompressed image alias
+
+- **Symptom:** car paint and other reflective surfaces render almost black. The GPU writes BC6H probe blocks through an integer image, but the compressed cubemap sampled by deferred lighting contains zeros.
+- **Cause:** compressed-alias tracking recognized single-layer 2D textures. A cubemap and a 2D array image can have the same block-linear layout, one array slice per face and one RGBA32UI texel per BC6H block. The two Metal textures did not share writes.
+- **Fix:** the existing compressed-alias path recognizes that pair when storage, block geometry, face stride, and mip layouts match. Image writes carry their mip level to the end of the pass or dispatch. The copies use the corresponding mip and faces, and partial copies and clears carry the destination's face range. Initial fills cover the shared subresources.
+- **Check:** `t_bc_alias` checks all six faces at two mip levels under Metal validation. In WRC, the specular probe's BC6H blocks survived the alias replay and reflections returned. The diffuse probe also needed its [source mips shared across sampling targets](#cubemap-mip-writes-through-a-2d-array).
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md).
+
+### Cubemap mip writes through a 2D array
+
+- **Symptom:** the title cars have reflections, but shadowed body panels, tires, and spectators stay almost black. The 32×32 diffuse cubemap has the same black BC6H block on all six faces.
+- **Cause:** the game renders the top mip of an HDR cubemap and generates the lower mips through a separate 2D array texture over the same storage. The sharing key contained the NVN target, so the cube sampler still read empty lower mips when it generated the diffuse probe.
+- **Fix:** `tex_alias_key` uses the common 2D array backing shape for cubes, cube arrays, and 2D arrays. Layout, mip count, format, and storage still match through the key. Binding a registered view retains its own sampling type.
+- **Check:** `t_upgrade_alias` writes a nonzero mip and face through an array and reads the same bytes through a cube view. WRC's title probe went from one black block repeated 384 times to 159 distinct BC6H blocks, restoring diffuse lighting on the car and the crowd.
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md).
 
 ### A shorter mip chain lost the uploaded levels
 
@@ -1141,10 +1181,11 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ### A render area for passes on very large targets
 
-- **Symptom:** a pass on a very large target costs about the same however little it draws; `DM_NVN_GPUPROF` shows time proportional to the target's area.
-- **Cause:** a pass with no render area covers its whole attachments. A synthetic pass on a flat 6400x6400 target cost about 0.1 ms, so the cost depends on what the target holds or how the host creates it; which of the two was not found.
-- **Fix:** a draw pass on a target of 16 M pixels or more that loads what it keeps stops at the far corner of its scissor when that is at most half the target (`renderTargetWidth` / `renderTargetHeight`, `g_rp_aw` in `nvn_mtl.m`; `DM_NVN_RP_AREA=0` turns it off). Only the draw path opens such a pass. A draw whose scissor leaves the area ends it, and so does anything else that needs the pass (`rp_begin`).
-- **Found on:** [Splatoon Raiders](../../dm/games/0400380020056000/README.md): each ink stamp's pass, scissored to 1952x2940 at (0, 3460), about 0.95 → 0.32 ms. Metal keeps what lies outside the area (a 6400x6400 target checked texel by texel on an M4 Pro, with API validation on).
+- **Symptom:** a pass on a very large target costs about the same however little it draws; `DM_NVN_GPUPROF` shows time proportional to the target's area. Or, when draws in one continued pass alternate between disjoint scissors on a very large target, the render-area check splits the pass on every scissor change (hundreds of load-all passes a frame; [issue #2756](https://github.com/seedds/nxnative/issues/2756)).
+- **Cause:** a pass with no render area covers its whole attachments. A synthetic pass on a flat 6400x6400 target cost about 0.1 ms, so the cost depends on what the target holds or how the host creates it; which of the two was not found. Sizing the render area from only the first draw's scissor then caused subsequent continued draws whose scissors moved outside that box to end the pass repeatedly (in Splatoon Raiders' FloorDungeon, 257 splits a frame on the 6400×6400 ink map whose ~730 draws all fit inside 1211×6400).
+- **Fix:** a draw pass on a target of 16 M pixels or more that loads what it keeps scans ahead with `op_cursor` (`rpa_scan` in `nvn_mtl.m`) across draws that can continue in the pass (same-target / leading-subset `OP_SET_RT`, deferred empty unbinds, deferred `OP_UPDATE_UB`, `OP_BARRIER`, counter ops and draw state) and stops at the far corner of the union of their scissors when that union is at most half the target (`renderTargetWidth` / `renderTargetHeight`, `g_rp_aw`; `DM_NVN_RP_AREA=0` turns it off); a wider union leaves the pass covering the whole target instead of splitting. Only the draw path opens such a pass. A draw whose scissor still leaves the area (e.g. past the scan limit), and anything else that needs the pass (`rp_begin`), ends it first.
+- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_rt_unbind` (`large_render_area` on a 4096×4096 target: interleaved disjoint scissors stay in one union-sized pass with untouched pixels outside intact, deferred empty unbind merges when enabled, >50% union falls back to one uncapped pass, and target switches stop the scan).
+- **Found on:** [Splatoon Raiders](../../dm/games/0400380020056000/README.md): each ink stamp's pass, scissored to 1952x2940 at (0, 3460), about 0.95 → 0.32 ms; FloorDungeon's interleaved stamps and occlusion queries on the 6400×6400 ink map ([issue #2756](https://github.com/seedds/nxnative/issues/2756), 257 render-area splits a frame, 55.98 ms in `gpuprof`, union 1211×6400 = 18.9%). Metal keeps what lies outside the area (a 6400x6400 target checked texel by texel on an M4 Pro, with API validation on).
 - **Note:** the same stamps sample the map they write, with a game barrier each, so each still takes a whole snapshot of it ([Same-pass feedback read through a snapshot](#same-pass-feedback-read-through-a-snapshot)), about 0.76 ms; a copy of the stamp's rectangle takes 0.09 ms, but nothing proves a stamp samples only inside it. **Open.**
 
 ### Variable rate shading ignored
@@ -1697,6 +1738,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause:** the game copies its depth-stencil target (Metal `Depth32Float_Stencil8`, 260) into a depth-only texture (`Depth32Float`, 252) of the same size. A Metal blit copies only between equal formats, and the draw path does not take depth formats.
 - **Fix:** such a copy, either way between the two formats, goes through a staging buffer kept from copy to copy: the 32-bit float depth is copied out of the source with `MTLBlitOptionDepthFromDepthStencil` and into the destination's depth plane the same way (`nvn_mtl.m`, the texture copy).
 - **Found on:** [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) (Frostbite): from the title on.
+
+### Copies between 2D textures and 3D texture planes
+
+- **Symptom:** the host reports a 32×32×1 texture-to-texture copy as unimplemented with matching formats and 3D 0→1.
+- **Cause:** the NVN replay rejected copies whenever only one of the textures was 3D. Metal's region-copy command accepts these copies one plane at a time.
+- **Fix:** the replay addresses a 3D plane through the origin's z coordinate and a 2D array layer through the texture slice. Matching-size, matching-format regions use the normal blit path.
+- **Check:** a Metal 4 round trip from 2D to depth plane 2 and back matched the source bytes under Metal API validation.
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md), during startup.
 
 ### Depth plane copies on the encode thread
 
@@ -2826,7 +2875,7 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 
 - **Symptom:** the NSP script's provisional profile said Vulkan, and the capture boot crashed in the GL layer.
 - **Cause:** `main` imports `vkGetInstanceProcAddr` for SDL's Vulkan loader, which nothing uses; the game draws with EGL and GL.
-- **Fix:** `profile_guess.py` picks GL when `main` imports `eglCreateWindowSurface` and names `glShaderSource`. It treats `vkGetInstanceProcAddr` as Vulkan evidence on its own when the RomFS contains SPIR-V, `main` has no EGL window or NVN loader import, and no loaded NRO imports the NVN loader. Re:ZERO resolves every Vulkan entry point through this loader.
+- **Fix:** `profile_guess.py` picks GL when `main` imports `eglCreateWindowSurface` and names `glShaderSource`. It picks Vulkan for a `vkGetInstanceProcAddr`-only `main` when neither `main` nor a loaded NRO imports `nvnBootstrapLoader` and either `main` names Vulkan instance/device creation, `vkCreateGraphicsPipelines` and a core draw command (`named_vulkan`, even alongside an EGL fallback, as in MARVEL Cosmic Invasion) or the RomFS contains SPIR-V with no EGL window import (Re:ZERO). An unused SDL loader names no pipeline or draw commands, so Balatro stays on GL.
 - **Found on:** [Digimon Story Cyber Sleuth: Complete Edition](../../dm/games/010014E00DB56000/README.md): `main` imports `nvnBootstrapLoader` and 13 EGL functions. Its graphics setup (`main+0x5ed8f0`) makes an NVN device first, which only a helper beside the movie player uses (`main+0x528000`–`+0x52c400`: a memory pool and four textures next to the movie's GL textures). Then `eglGetDisplay`, `eglBindAPI(EGL_OPENGL_API)`, a 4.5 core context, a window surface on `vi::CreateLayer(w, h)` and a glad loader (`main+0x52c460`). Of the 22 games extracted here (at the time), only Digimon matches the rule. [Balatro](../../dm/games/0100CD801CE5E000/README.md) (SDK 18.3.2, LÖVE 11.4 on OpenGL with SDL and LuaJIT; one boot): `main` imports the EGL functions and `vkGetInstanceProcAddr`, SDL's Vulkan loader, which nothing calls (`subsdk1` is NVIDIA's Vulkan driver); Hades and both Galaxies import 99 or 100 Vulkan functions, `vkCreateInstance` among them.
 - **Note:** [Absolum](../../dm/games/0100A83022A22000/README.md) imports the same EGL functions (SDL3) but renders with NVN and names no GL function.
 

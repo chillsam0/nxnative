@@ -136,7 +136,7 @@ FRAMEWORKS_BASE = [
     'WebKit', 'UserNotifications', 'QuartzCore', 'Metal', 'MetalFX', 'GameController',
     'CoreBluetooth', 'CoreHaptics', 'AudioToolbox', 'CoreAudio', 'AVFAudio',
     'CoreFoundation', 'CoreGraphics', 'VideoToolbox', 'CoreMedia', 'CoreVideo',
-    'ImageIO', 'UniformTypeIdentifiers', 'UIKit', 'Foundation',
+    'ImageIO', 'UniformTypeIdentifiers', 'UIKit', 'Foundation', 'Network',
 ]
 IMPORT = re.compile(r'^\s*#\s*(?:import|include)\s*<(\w+)/', re.M)
 
@@ -326,6 +326,8 @@ def info_plist(bundle_id, name, version, category, show_fps, lang, sdk_ver, sdk_
         'LSSupportsGameMode': True,
         'GCSupportsControllerUserInteraction': True,
         'NSBluetoothAlwaysUsageDescription': 'Plays Nintendo Switch 2 controllers over Bluetooth while you hold Sync on one.',
+        'NSLocalNetworkUsageDescription': 'Finds other players on this Wi-Fi for local play.',
+        'NSBonjourServices': ['_http._tcp'],
         'GCSupportedGameControllers': [{'ProfileName': 'ExtendedGamepad'}],
         'CADisableMinimumFrameDurationOnPhone': True,
         'UIApplicationSceneManifest': {

@@ -290,9 +290,9 @@ def main():
     for path in (part, tmp, ipart):
         if os.path.lexists(path): os.unlink(path)
     old, idx, infos = (None, None, {}) if a.no_reuse or not any(apfs.values()) else load_index(a.out) or (None, None, {})
-    keep, kept = prefix(es, files, infos, old, idx, apfs) if old else ([], 0)
     z = None
     try:
+        keep, kept = prefix(es, files, infos, old, idx, apfs) if old else ([], 0)
         if kept:
             if clone(old, tmp):
                 with open(tmp, 'r+b') as f: f.truncate(kept)
@@ -323,7 +323,7 @@ def main():
                 pend.append(('load', e, pool.submit(load, e.path, deflate))); inflight += e.st.st_size
             while pend: inflight -= one()
         z.close()
-        if old: old.close(); old = None   # Windows refuses os.replace onto a file this process still has open
+        if old: old.close(); old = None   # close before replacing the old IPA (Windows refuses os.replace onto an open file)
         st = os.stat(part)   # bind the index to this file before publishing; rename preserves its mtime
         os.replace(part, a.out)
     except BaseException:
