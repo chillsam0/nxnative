@@ -42,7 +42,7 @@ def _discover_mods_dir(argv_rest):
                   '--app-name', '--bundle-id', '--romfs', '--platform', '--icon', '--fallback-icon',
                   '--mac-sign', '--team-id', '--xcode-workspace', '-l', '--language', '--work-dir',
                   '--env-file', '--gpu', '--glslc-play', '--nvn-runtime-python', '--program',
-                  '--profile-out', '--progress'}
+                  '--profile-out', '--progress', '--acnh-speedfix', '--exefs-patches'}
     pos = []
     for a in argv_rest:
         if skip_next: skip_next = False; continue
@@ -222,7 +222,7 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
         return type(g)(g.dir)
     up.heap_check = heap_estimate
 
-    def region_skip(repo, d, patched, work, env, logs, g, mac_only=False):
+    def region_skip(repo, d, patched, work, env, logs, g, mac_only=False, *, aoc=None):
         up.PROG.stage('address regions (no Mac host)')
         p = g.dir / 'game.tsv'
         p.write_text(p.read_text(encoding='utf-8') + f'\n# address regions: {time.strftime("%Y-%m-%d")}, not checked (no Mac host on this PC)\n', encoding='utf-8')

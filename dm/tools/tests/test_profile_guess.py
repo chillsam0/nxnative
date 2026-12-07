@@ -165,6 +165,16 @@ class GlslSources(unittest.TestCase):
         self.assertEqual(pg.shader_sources(egl_loader, 0, [], 0, 0, gl_names=2, vk_named=True, nro_imports=frozenset({'nvnBootstrapLoader'}))['graphics'][0], 'nvn')
         self.assertEqual(pg.shader_sources(egl_loader | {'nvnBootstrapLoader'}, 0, [], 0, 0, gl_names=2, vk_named=True)['graphics'][0], 'gl')
 
+    def test_observed_gl_shaders_resolve_a_name_only_vulkan_match(self):
+        imports = {'vkGetInstanceProcAddr', 'eglCreateWindowSurface'}
+        src = pg.shader_sources(imports, 0, [], 0, 0, captured_gl=True, gl_names=2, vk_named=True)
+        self.assertEqual(src['graphics'][0], 'gl')
+        self.assertTrue(src['gl_capture'][0])
+        self.assertFalse(src['vk_capture'][0])
+        for imp, spirv in ((imports | {'vkQueueSubmit'}, 0), (imports, 1)):
+            src = pg.shader_sources(imp, 0, [], spirv, 0, captured_gl=True, gl_names=2, vk_named=True)
+            self.assertEqual(src['graphics'][0], 'vulkan')
+
     def test_build_sources_skips_vk_scan_when_nvn_is_imported(self):
         img = b'\0vkCreateInstance\0vkCreateDevice\0vkCreateGraphicsPipelines\0vkCmdDraw\0glShaderSource\0'
         imports = [('nvnBootstrapLoader', False, 1), ('eglCreateWindowSurface', False, 1), ('vkGetInstanceProcAddr', False, 1)]
@@ -559,6 +569,12 @@ class Ue3OodlePackages(unittest.TestCase):
         wide = self.pkg([(b'\x8c\x0a' + b'x' * 10, 0x40)], wide=True)
         self.assertFalse(pg.ue3_oodle_package(wide[:28]))
 
+    def test_detects_oodle_in_whole_file_compressed_package(self):
+        package = self.pkg([(b'\x8c\x06' + b'x' * 10, 0x40)], block=0x20000)
+        wrapped = package[16:]   # no package summary before the outer chunk
+        self.assertTrue(pg.ue3_oodle_package(wrapped, '.xxx'))
+        self.assertFalse(pg.ue3_oodle_package(wrapped[:24], '.xxx'))
+
 
 class ManifestProvenance(unittest.TestCase):
     """Multi-program NUP manifests tag sibling rows in an optional fourth column: combined inventory stays whole, while biggest (romfs_marker) stays in the packed program."""
@@ -635,12 +651,15 @@ class DecoderSources(unittest.TestCase):
 
     def test_other_decoder_formats_across_dir_and_image(self):
         ue3 = Ue3OodlePackages.pkg([(b'\x8c\x0a' + b'x' * 10, 0x40)], wide=False)
+        dcx_krak = b'DCX\0' + bytes(0x24) + b'KRAK' + bytes(0x20)
+        dcx_dflt = b'DCX\0' + bytes(0x24) + b'DFLT' + bytes(0x20)
         cases = (
             ('trinity', {'arc/data.trpfs': b'ONEPACK\0' + bytes(16)}, 'oodle_packs', 'Trinity pack'),
             ('pkz-oodle', {'data/a.pkz': self._pkz(b'OodleKraken\0')}, 'oodle_packs', 'PlatinumGames PKZ'),
             ('gfpak-oodle', {'data/a.gfpak': self._gfpak(3)}, 'oodle_packs', 'GFPAK'),
             ('ue3-oodle', {'cooked/shaders.upk': ue3}, 'oodle_packs', 'Unreal Engine 3'),
             ('frostbite', {'Data/layout.toc': bytes.fromhex('00d1ce01') + bytes(16)}, 'oodle_packs', 'Frostbite'),
+            ('dcx-oodle', {'shader/allshader.shaderbdlebnd.dcx': dcx_krak}, 'oodle_packs', 'FromSoftware DCX'),
             ('ue-v4-legacy', {'Paks/game.pak': self._ue_v4_pak()}, 'ue_legacy', 'Unreal pak'),
         )
         for label, files, key, snippet in cases:
@@ -649,7 +668,8 @@ class DecoderSources(unittest.TestCase):
                     got = pg.decoder_sources([root])
                     self.assertTrue(got[key][0], got)
                     self.assertIn(snippet, got[key][1])
-        for label, files in (('pkz-zstd', {'data/a.pkz': self._pkz(b'ZStandard\0')}), ('gfpak-lz4', {'data/a.gfpak': self._gfpak(2)})):
+        for label, files in (('pkz-zstd', {'data/a.pkz': self._pkz(b'ZStandard\0')}), ('gfpak-lz4', {'data/a.gfpak': self._gfpak(2)}),
+                             ('dcx-dflt', {'shader/shader.shaderbnd.dcx': dcx_dflt}), ('dcx-nonshader', {'map/m10.mapbnd.dcx': dcx_krak})):
             for kind, root in self._roots(files):
                 with self.subTest(label=label, kind=kind):
                     got = pg.decoder_sources([root])

@@ -6,7 +6,7 @@
 #   Darwin compiler-rt       -> win/ios/compat_rt.c (__isPlatformVersionAtLeast via _availability_version_check)
 #   actool / sips / plutil   -> Pillow PNG icons (CFBundleIcons) + Python plistlib
 #   codesign --entitlements  -> win/macho_sign.py (ad-hoc Mach-O signature with XML + DER entitlements)
-#   make host_msl + dmhost   -> dm/gfx/tools/host_msl.py + dm/host/Makefile source rules (host, gfx, libvpx, dav1d)
+#   make host_msl + dmhost   -> dm/gfx/tools/host_msl.py + dm/host/Makefile source rules (host, gfx, libvpx, dav1d, opus)
 import concurrent.futures as cf, hashlib, json, os, plistlib, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
@@ -84,7 +84,7 @@ def _expand_make_list(expr, base_dir):
 
 # ---- dm/host/Makefile source rules, reproduced ----
 def host_sources(game_h_dir, msl_h_dir):
-    """Returns list of (source_path, extra_flags, extra_incs) matching dm/host/Makefile for iOS (host + gfx + libvpx + dav1d)"""
+    """Returns list of (source_path, extra_flags, extra_incs) matching dm/host/Makefile for iOS (host + gfx + libvpx + dav1d + opus)"""
     mk = (HOST / 'Makefile').read_text(encoding='utf-8')
     m_src = re.search(r'^SRC=(.+)$', mk, re.M)
     m_gfx = re.search(r'^GFX=(.+)$', mk, re.M)
@@ -106,9 +106,12 @@ def host_sources(game_h_dir, msl_h_dir):
         key=lambda p: p.as_posix()
     )
 
+    opus = DM / 'third_party/opus'
+    opus_src = sorted(opus.rglob('*.c'), key=lambda p: p.as_posix())
+
     host_incs = [
         DM / 'gfx/nvn/include', Path(msl_h_dir), DM / 'third_party/vulkan-headers/include',
-        Path(game_h_dir), vpx, dav1d / 'include', DM / 'third_party/stb_vorbis',
+        Path(game_h_dir), vpx, dav1d / 'include', opus / 'include', DM / 'third_party/stb_vorbis',
     ]
     host_files = []
     host_dirs = []
@@ -125,15 +128,21 @@ def host_sources(game_h_dir, msl_h_dir):
     vpx_incs = [vpx.resolve(), (vpx / 'config').resolve()]
     dav1d_incs = [dav1d.resolve(), (dav1d / 'include').resolve(), (dav1d / 'config').resolve()]
     dav1d_flags = ['-fvisibility=hidden', '-fomit-frame-pointer', '-fno-align-functions']
+    opus_incs = [opus.resolve(), (opus / 'include').resolve(), (opus / 'celt').resolve(), (opus / 'silk').resolve(), (opus / 'src').resolve()]
+    opus_flags = [
+        '-fvisibility=hidden', '-DOPUS_BUILD', '-DUSE_ALLOCA', '-DHAVE_LRINTF', '-DHAVE_LRINT',
+        '-DOPUS_ARM_MAY_HAVE_NEON_INTR', '-DOPUS_ARM_PRESUME_NEON_INTR', '-DOPUS_ARM_PRESUME_AARCH64_NEON_INTR',
+    ]
 
     items = [(f, [], host_incs_resolved) for f in host_files]
     items += [(f.resolve(), [], vpx_incs) for f in vpx_src]
     items += [(f.resolve(), dav1d_flags, dav1d_incs) for f in dav1d_src]
+    items += [(f.resolve(), opus_flags, opus_incs) for f in opus_src]
     return items, host_incs_resolved
 
 
 FRAMEWORKS_BASE = [
-    'WebKit', 'UserNotifications', 'QuartzCore', 'Metal', 'MetalFX', 'GameController',
+    'Security', 'Photos', 'WebKit', 'UserNotifications', 'QuartzCore', 'Metal', 'MetalFX', 'GameController',
     'CoreBluetooth', 'CoreHaptics', 'AudioToolbox', 'CoreAudio', 'AVFAudio',
     'CoreFoundation', 'CoreGraphics', 'VideoToolbox', 'CoreMedia', 'CoreVideo',
     'ImageIO', 'UniformTypeIdentifiers', 'UIKit', 'Foundation', 'Network',
@@ -328,6 +337,7 @@ def info_plist(bundle_id, name, version, category, show_fps, lang, sdk_ver, sdk_
         'NSBluetoothAlwaysUsageDescription': 'Plays Nintendo Switch 2 controllers over Bluetooth while you hold Sync on one.',
         'NSLocalNetworkUsageDescription': 'Finds other players on this Wi-Fi for local play.',
         'NSBonjourServices': ['_http._tcp'],
+        'NSPhotoLibraryAddUsageDescription': 'Saves the screenshots you take in the game to your photo library.',
         'GCSupportedGameControllers': [{'ProfileName': 'ExtendedGamepad'}],
         'CADisableMinimumFrameDurationOnPhone': True,
         'UIApplicationSceneManifest': {
@@ -374,13 +384,17 @@ def make_icons(src, app):
 def git_commit():
     try:
         c = subprocess.run(['git', '-C', str(DM), 'rev-parse', '--short=12', 'HEAD'], capture_output=True, text=True, timeout=10)
-        if c.returncode != 0 or not c.stdout.strip(): return ''
-        commit = c.stdout.strip()
-        st = subprocess.run(['git', '-C', str(DM), 'status', '--porcelain', '--untracked-files=no'], capture_output=True, text=True, timeout=10)
-        if st.returncode == 0 and st.stdout.strip(): commit += '+dirty'
-        return commit
+        if c.returncode == 0 and c.stdout.strip():
+            commit = c.stdout.strip()
+            st = subprocess.run(['git', '-C', str(DM), 'status', '--porcelain', '--untracked-files=no'], capture_output=True, text=True, timeout=10)
+            if st.returncode == 0 and st.stdout.strip(): commit += '+dirty'
+            return commit
     except OSError:
-        return ''
+        pass
+    cf_file = REPO / '.nxnative-commit'
+    if cf_file.is_file():
+        return cf_file.read_text(encoding='utf-8').strip()
+    return ''
 
 
 def lib_has(lib_dir):
@@ -405,8 +419,10 @@ def check_program(gm, v, game_id, patched, romfs, msl_ios, gfx, capture=False):
         elif (msl_ios / 'gl/gl_shaders.metallib').exists(): gfx = 'gl'
         else: gfx = 'nvn'
     if capture:
-        msldir = {'vulkan': 'vk', 'gl': 'gl'}.get(gfx, f'b-{v}')
+        msldir = {'vulkan': 'vk', 'gl': 'gl', 'none': 'none'}.get(gfx, f'b-{v}')
         return prof, mods, gfx, msldir
+    if gfx == 'none':
+        return prof, mods, gfx, 'none'
     if gfx == 'vulkan':
         if not (msl_ios / 'vk/vk_shaders.metallib').exists(): die(f'no iOS Vulkan shader library {msl_ios}/vk')
         msldir = 'vk'
@@ -437,7 +453,7 @@ def copy_program_tables(game_id, prof, patched, vnacp, gfx, td, env, capture=Fal
     for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv'):
         for f in patched.glob(pat): shutil.copy2(f, td)
     if (patched / 'nro.tsv').exists(): shutil.copy2(patched / 'nro.tsv', td)
-    if gfx in ('vulkan', 'gl'):
+    if gfx in ('vulkan', 'gl', 'none'):
         if (gd / 'shader_map.tsv').exists(): shutil.copy2(gd / 'shader_map.tsv', td)
     else:
         for f in ('shader_map.tsv', 'c1_full.tsv'):
@@ -631,6 +647,17 @@ def main():
         t('no pipeline archive (' + (f'DM_PSO_GPUS={gpus}' if 'DM_PSO_GPUS' in env else 'profile does not set pso_mtl4 on') + ')')
 
     if env.get('DM_ENV_FILE'): shutil.copy2(env['DM_ENV_FILE'], dmres / 'env.txt')
+    if env.get('DM_IOS_VARIANT'):
+        vdir = Path(env['DM_IOS_VARIANT'])
+        if programs: die('DM_IOS_VARIANT needs a single program')
+        if not ((vdir / 'patched').is_dir() and patched0.resolve() == (vdir / 'patched').resolve()
+                and (vdir / 'env.txt').is_file() and (vdir / 'env.txt').stat().st_size > 0
+                and (vdir / 'romfs').is_dir()):
+            die('DM_IOS_VARIANT needs its matching PATCHED directory, env.txt and romfs overlay')
+        dst_var = dmres / 'variant'
+        dst_var.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(vdir / 'env.txt', dst_var / 'env.txt')
+        shutil.copytree(vdir / 'romfs', dst_var / 'romfs', dirs_exist_ok=True)
 
     # Shared fonts (make_shared_fonts.py: all 6 Switch shared font stand-ins)
     font = tc.std_font() or die('no standard font: set STD_FONT to a TTF with broad Unicode coverage')
@@ -707,7 +734,7 @@ def main():
         for pn, _, p_prof, _, _, p_romfs, p_msl, p_gfx, p_msldir in programs:
             skip.append(f'{P}/p{pn}')
             maps.append(f'{P}/p{pn}/romfs.img={p_romfs}' if rfs.is_image(p_romfs) else f'{P}/p{pn}/romfs={p_romfs}')
-            maps.append(f'{P}/msl/p{pn}/{p_msldir}={p_msl / p_msldir}')
+            if p_msldir != 'none': maps.append(f'{P}/msl/p{pn}/{p_msldir}={p_msl / p_msldir}')
             if not capture and p_gfx == 'nvn' and (p_prof.dir / 'gl_capture.tsv').is_file() and (p_prof.dir / 'gl_capture.tsv').stat().st_size > 0:
                 maps.append(f'{P}/msl/p{pn}/gl={p_msl / "gl"}')
             for extra in ('html', 'jit', 'romfs_programs'):
@@ -729,7 +756,7 @@ def main():
             maps.append(f'{P}/romfs={romfs0}')
         if has_aoc: maps.append(f'{P}/aoc={aoc}')
         if pso: maps.append(f'{P}/pso={pso}')
-        maps.append(f'{P}/msl/{msldir0}={msl_ios0 / msldir0}')
+        if msldir0 != 'none': maps.append(f'{P}/msl/{msldir0}={msl_ios0 / msldir0}')
         maps.append(f'{P}={app}')
         if not capture and gfx0 == 'nvn' and (prof0.dir / 'gl_capture.tsv').is_file() and (prof0.dir / 'gl_capture.tsv').stat().st_size > 0:
             maps.append(f'{P}/msl/gl={msl_ios0 / "gl"}')

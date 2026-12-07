@@ -18,6 +18,7 @@
 #import "CloudSaves.h"
 #import "DmGameMenu.h"
 #import "DmRotation.h"
+#include "account_users.h"
 #include "dm_lan_peers.h"
 #include "save_sync.h"
 
@@ -26,6 +27,7 @@ extern int front_screen_max_fps(void);   // front_ios.m: 40 and 120 fps offered 
 @interface DmSetting : NSObject
 @property (copy) NSString *env, *kind, *label, *note, *def, *section, *needs, *on, *off;
 @property (copy) NSArray<NSArray<NSString *> *> *options;   // choice: [value, label]
+@property (copy) NSArray<NSNumber *> *baseDocked, *baseHandheld;
 @property double min, max, step;
 @property BOOL hasMin, hasMax, hasStep;
 @property BOOL disabled;
@@ -94,6 +96,11 @@ static NSArray<DmSetting *> *load_settings(NSData *data) {
         if ([d[@"min"] isKindOfClass:NSNumber.class]) { s.min = [d[@"min"] doubleValue]; s.hasMin = YES; }
         if ([d[@"max"] isKindOfClass:NSNumber.class]) { s.max = [d[@"max"] doubleValue]; s.hasMax = YES; }
         if ([d[@"step"] isKindOfClass:NSNumber.class]) { s.step = [d[@"step"] doubleValue]; s.hasStep = YES; }
+        if ([d[@"base"] isKindOfClass:NSDictionary.class]) {
+            NSDictionary *bd = d[@"base"];
+            if ([bd[@"docked"] isKindOfClass:NSArray.class]) s.baseDocked = bd[@"docked"];
+            if ([bd[@"handheld"] isKindOfClass:NSArray.class]) s.baseHandheld = bd[@"handheld"];
+        }
         s.disabled = [d[@"disabled"] isKindOfClass:NSNumber.class] && [d[@"disabled"] boolValue];
         [out addObject:s];
     }
@@ -189,7 +196,8 @@ static NSURL *prewarm_upload_shader_map(void) {
     NSURL *res = NSBundle.mainBundle.resourceURL;
     if (!res) return nil;
     NSFileManager *fm = NSFileManager.defaultManager;
-    if ([fm fileExistsAtPath:[res URLByAppendingPathComponent:@"dm/programs.txt"].path]) return nil;
+    if ([fm fileExistsAtPath:[res URLByAppendingPathComponent:@"dm/programs.txt"].path] ||
+        [fm fileExistsAtPath:[res URLByAppendingPathComponent:@"dm/programs.tsv"].path]) return nil;
     NSURL *map = [res URLByAppendingPathComponent:@"dm/shader_map.tsv"];
     return [fm fileExistsAtPath:map.path] ? map : nil;
 }
@@ -505,7 +513,8 @@ static BOOL prewarm_manifest_available(void) {
     NSURL *res = NSBundle.mainBundle.resourceURL;
     if (!res) return NO;
     NSFileManager *fm = NSFileManager.defaultManager;
-    if ([fm fileExistsAtPath:[res URLByAppendingPathComponent:@"dm/programs.txt"].path]) return NO;
+    if ([fm fileExistsAtPath:[res URLByAppendingPathComponent:@"dm/programs.txt"].path] ||
+        [fm fileExistsAtPath:[res URLByAppendingPathComponent:@"dm/programs.tsv"].path]) return NO;
     if ([fm fileExistsAtPath:[res URLByAppendingPathComponent:@"dm/c1_full.tsv"].path]) return YES;
     NSArray<NSString *> *msl = [fm contentsOfDirectoryAtPath:[res URLByAppendingPathComponent:@"msl"].path error:nil];
     for (NSString *entry in msl) if ([entry hasPrefix:@"b-"]) return YES;
@@ -675,13 +684,79 @@ static void prewarm_manifest_update(void (^completion)(NSString *status)) {
     }] resume];
 }
 
+// ---- Local Horizon account users (mirrors LauncherUsers.swift / account_users.h) ----
+static NSString *const kAccountUserPrefKey = @"account.user";
+static const int kAccountMaxUsers = 8;
+
+static NSString *account_fixed_env(void) {
+    const char *raw = getenv("DM_USER");
+    return (raw && *raw) ? @(raw) : nil;
+}
+
+static NSString *account_nickname(int slot) {
+    char buf[64] = "";
+    dm_account_nickname(slot, buf, sizeof buf);
+    return @(buf);
+}
+
+static NSString *account_custom_nickname(int slot) {
+    char buf[64] = "";
+    dm_account_custom_nickname(slot, buf, sizeof buf);
+    return @(buf);
+}
+
+static int account_effective_slot(void) {
+    unsigned mask = dm_account_users_reload();
+    if (!mask) return 0;
+    const char *env = getenv("DM_USER");
+    if (env) {
+        int slot = dm_account_parse_user_env(env);
+        return (slot >= 0 && slot < kAccountMaxUsers && (mask & (1u << slot))) ? slot : 0;
+    }
+    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:kAccountUserPrefKey];
+    if (saved.length) {
+        int slot = dm_account_parse_user_env(saved.UTF8String);
+        return (slot >= 0 && slot < kAccountMaxUsers && (mask & (1u << slot))) ? slot : 0;
+    }
+    return 0;
+}
+
+static void account_select_slot(int slot) {
+    if (slot <= 0) [NSUserDefaults.standardUserDefaults removeObjectForKey:kAccountUserPrefKey];
+    else [NSUserDefaults.standardUserDefaults setObject:[NSString stringWithFormat:@"%d", slot + 1] forKey:kAccountUserPrefKey];
+}
+
+static int account_apply_to_env(void) {
+    int slot = account_effective_slot();
+    if (!getenv("DM_USER") && slot > 0) {
+        NSString *val = [NSString stringWithFormat:@"%d", slot + 1];
+        setenv("DM_USER", val.UTF8String, 0);
+        fprintf(stderr, "launcher: user %d (%s)\n", slot + 1, account_nickname(slot).UTF8String);
+    }
+    return slot;
+}
+
+static NSString *account_save_dir(int slot) {
+    const char *save = getenv("DM_SAVE");
+    if (!save || !*save) return nil;
+    char buf[1024] = "";
+    if (dm_account_save_dir(buf, sizeof buf, save, slot) != 0) return nil;
+    return @(buf);
+}
+
 // ---- LauncherModel ----
+static NSArray<NSString *> *pad_pref_keys(void) {
+    return @[@"DmMenuPosition", @"DmPadSwapFace", @"DmPadShow", @"DmPadScale", @"DmPadOpacity"];
+}
+
 @interface DmLauncherModel : NSObject
 @property (strong) NSArray<DmSetting *> *settings;
 @property (strong) NSArray<NSString *> *sections;
 @property (strong) NSSet<NSString *> *fixed;
 @property (strong) NSSet<NSString *> *fromLaunch;
 @property BOOL ignoreSaved;
+@property BOOL padPrefsChanged;
+@property BOOL clearPadPrefsOnApply;
 @property (strong) NSMutableDictionary<NSString *, NSString *> *values;
 @end
 
@@ -726,6 +801,13 @@ static void lan_play_finish(void) {
     _ignoreSaved = [env[@"DM_SAVED_CHOICES"] isEqualToString:@"0"];
     if (_ignoreSaved) fprintf(stderr, "launcher: saved choices ignored (DM_SAVED_CHOICES=0)\n");
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    BOOL hasMenuBtn = NO;
+    for (DmSetting *s in settings) if ([s.env isEqualToString:@"DM_MENU_BUTTON"]) { hasMenuBtn = YES; break; }
+    if (!_ignoreSaved && hasMenuBtn) {
+        for (NSString *pk in pad_pref_keys()) {
+            if ([ud objectForKey:pk] != nil) { _padPrefsChanged = YES; break; }
+        }
+    }
     for (DmSetting *s in settings) {
         NSString *envv = env[s.env];
         if ([fx containsObject:s.env] && envv) { _values[s.env] = envv; continue; }
@@ -764,13 +846,26 @@ static void lan_play_finish(void) {
     NSString *v = [self value:s]; NSScanner *sc = [NSScanner scannerWithString:v]; double d;
     return ([sc scanDouble:&d] && sc.isAtEnd) ? d : (s.hasMax ? s.max : 1);
 }
-- (NSString *)percentage:(DmSetting *)s { return [NSString stringWithFormat:@"%ld %%", lround([self rangeValue:s] * 100)]; }
+- (NSString *)rangeLabel:(DmSetting *)s value:(double)v {
+    if (!isfinite(v)) return [NSString stringWithFormat:@"%g", v];
+    long pct = lround(v * 100.0);
+    NSString *p = [NSString stringWithFormat:@"%ld %%", pct];
+    BOOL handheld = [(self.values[@"DM_OPMODE"] ?: @"1") isEqualToString:@"0"];
+    NSArray<NSNumber *> *sz = handheld ? s.baseHandheld : s.baseDocked;
+    if (sz.count == 2) {
+        long w = lround(sz[0].doubleValue * v), h = lround(sz[1].doubleValue * v);
+        return [NSString stringWithFormat:@"%@ (%ld × %ld)", p, w, h];
+    }
+    return p;
+}
+- (NSString *)percentage:(DmSetting *)s { return [self rangeLabel:s value:[self rangeValue:s]]; }
 - (NSString *)choiceLabel:(DmSetting *)s {
     NSString *cur = [self value:s];
     for (NSArray *o in [s offeredOptionsForCurrent:cur]) if ([o[0] isEqualToString:cur]) return o[1];
     return cur;
 }
 - (BOOL)changed {
+    if (self.padPrefsChanged) return YES;
     for (DmSetting *s in self.settings) if (!s.disabled && ![self.fixed containsObject:s.env] && ![s isDefault:[self value:s]]) return YES;
     return NO;
 }
@@ -790,12 +885,17 @@ static void lan_play_finish(void) {
         if (!self.ignoreSaved) [ud removeObjectForKey:[@"launcher." stringByAppendingString:s.env]];
         if (![self.fixed containsObject:s.env]) self.values[s.env] = s.def;
     }
+    if (self.padPrefsChanged) { self.padPrefsChanged = NO; self.clearPadPrefsOnApply = YES; }
     if (self.values[@"DM_ROTATION"]) dm_rotation_set(self.values[@"DM_ROTATION"].UTF8String);
     lan_play_follow(self);
     fprintf(stderr, "launcher: settings reset to the game's defaults\n");
 }
 - (void)apply {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if (!self.ignoreSaved && self.clearPadPrefsOnApply) {
+        for (NSString *pk in pad_pref_keys()) [ud removeObjectForKey:pk];
+        self.clearPadPrefsOnApply = NO;
+    }
     for (DmSetting *s in self.settings) {
         NSString *v = [self value:s], *key = [@"launcher." stringByAppendingString:s.env];
         if (s.disabled) continue;
@@ -823,7 +923,7 @@ static void lan_play_finish(void) {
 @end
 
 // ---- In-game menu (DmGameMenu.h, replaces GameMenu.swift) ----
-// Front ends supply DM_GAME_MENU_TEXT in this order: 0 moreSettings, 1 controllerLayout, 2 tap, 3 fixedSetting.
+// Front ends supply DM_GAME_MENU_TEXT in this order: 0 moreSettings, 1 controllerLayout, 2 tap, 3 fixedSetting, 4 screenshot, 5 touchControls.
 static NSString *game_menu_text(NSInteger idx, NSString *english) {
     const char *raw = getenv("DM_GAME_MENU_TEXT");
     if (!raw || !*raw) return english;
@@ -869,6 +969,97 @@ static UIMenuElement *game_menu_row(DmLauncherModel *m, DmSetting *s) {
     return sub;
 }
 
+static UIMenu *touch_controls_menu(void) {
+    int curScale = dm_pad_scale();
+    NSMutableArray<UIAction *> *scales = [NSMutableArray array];
+    const int scaleOpts[] = {80, 100, 120};
+    for (int i = 0; i < 3; i++) {
+        int pct = scaleOpts[i];
+        UIAction *a = [UIAction actionWithTitle:[NSString stringWithFormat:@"%d%%", pct] image:nil identifier:nil handler:^(UIAction *act) {
+            dm_pad_scale_set(pct);
+        }];
+        a.state = (curScale == pct) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [scales addObject:a];
+    }
+    UIMenu *size = [UIMenu menuWithTitle:@"Size" image:nil identifier:nil options:UIMenuOptionsSingleSelection children:scales];
+
+    int curOpacity = dm_pad_opacity();
+    NSMutableArray<UIAction *> *opacities = [NSMutableArray array];
+    const int opacityOpts[] = {25, 50, 75, 100};
+    for (int i = 0; i < 4; i++) {
+        int pct = opacityOpts[i];
+        UIAction *a = [UIAction actionWithTitle:[NSString stringWithFormat:@"%d%%", pct] image:nil identifier:nil handler:^(UIAction *act) {
+            dm_pad_opacity_set(pct);
+        }];
+        a.state = (curOpacity == pct) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [opacities addObject:a];
+    }
+    UIMenu *opacity = [UIMenu menuWithTitle:@"Opacity" image:nil identifier:nil options:UIMenuOptionsSingleSelection children:opacities];
+
+    bool swapOn = dm_pad_swap_face();
+    UIAction *swap = [UIAction actionWithTitle:@"Swap A/B and X/Y" image:nil identifier:nil handler:^(UIAction *act) {
+        dm_pad_swap_face_set(!swapOn);
+    }];
+    swap.state = swapOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+
+    NSArray<NSString *> *ctrlTitles = @[@"Left stick", @"D-pad", @"Right stick"];
+    NSMutableArray<UIMenuElement *> *toggles = [NSMutableArray arrayWithObject:swap];
+    for (int cid = 0; cid < 3; cid++) {
+        bool shown = dm_pad_control_shown(cid);
+        UIAction *a = [UIAction actionWithTitle:ctrlTitles[cid] image:nil identifier:nil handler:^(UIAction *act) {
+            dm_pad_control_set(cid, !shown);
+        }];
+        a.state = shown ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [toggles addObject:a];
+    }
+
+    NSMutableArray<UIMenuElement *> *groups = [NSMutableArray arrayWithObjects:
+        [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[size, opacity]],
+        [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:toggles],
+        nil];
+    if (dm_pad_custom_changed()) {
+        UIAction *reset = [UIAction actionWithTitle:@"Reset" image:nil identifier:nil handler:^(UIAction *act) {
+            dm_pad_custom_reset();
+        }];
+        reset.attributes = UIMenuElementAttributesDestructive;
+        [groups addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[reset]]];
+    }
+    return [UIMenu menuWithTitle:game_menu_text(5, @"Touch controls") image:nil identifier:nil options:0 children:groups];
+}
+
+static UIMenuElement *game_menu_range(DmLauncherModel *m, DmSetting *s) {
+    if (!s.hasMin || !s.hasMax || !isfinite(s.min) || !isfinite(s.max) || s.min >= s.max) return nil;
+    double step = (s.hasStep && isfinite(s.step) && s.step > 0) ? s.step : 0.05;
+    NSString *now = [m value:s];
+    if ([m.fixed containsObject:s.env]) {
+        double val = 0;
+        NSString *lbl = [s validRangeValue:now out:&val] ? [m rangeLabel:s value:val] : now;
+        UIAction *a = [UIAction actionWithTitle:s.label image:nil identifier:nil handler:^(UIAction *act) {}];
+        a.attributes = UIMenuElementAttributesDisabled;
+        a.subtitle = [NSString stringWithFormat:@"%@ · %@", lbl, game_menu_text(3, @"Set in env.txt")];
+        return a;
+    }
+    double span = (s.max - s.min) / step;
+    if (!isfinite(span)) return nil;
+    long steps = lround(span);
+    if (steps < 1 || steps > 100) return nil;
+    double curNum = NAN;
+    [s validRangeValue:now out:&curNum];
+    NSMutableArray<UIAction *> *actions = [NSMutableArray arrayWithCapacity:(NSUInteger)(steps + 1)];
+    for (long i = 0; i <= steps; i++) {
+        double raw = fmin(s.max, s.min + (double)i * step);
+        double n = fabs(raw) < 1e-9 ? 0.0 : raw;
+        NSString *valStr = [NSString stringWithFormat:@"%.2f", n];
+        UIAction *a = [UIAction actionWithTitle:[m rangeLabel:s value:n] image:nil identifier:nil handler:^(UIAction *act) {
+            [m choose:s value:valStr];
+            dm_setting_live(s.env.UTF8String, valStr.UTF8String);
+        }];
+        a.state = (isfinite(curNum) && fabs(curNum - n) < 1e-6) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [actions addObject:a];
+    }
+    return [UIMenu menuWithTitle:s.label image:nil identifier:nil options:UIMenuOptionsSingleSelection children:actions];
+}
+
 static NSArray<UIMenuElement *> *game_menu_items(void) {
     NSArray<NSString *> *names = @[@"2D", @"3D", game_menu_text(2, @"Tap")];
     NSMutableArray<UIAction *> *layouts = [NSMutableArray array];
@@ -880,23 +1071,28 @@ static NSArray<UIMenuElement *> *game_menu_items(void) {
         [layouts addObject:a];
     }
     UIMenu *layoutMenu = [UIMenu menuWithTitle:game_menu_text(1, @"Controller layout") image:nil identifier:nil options:UIMenuOptionsSingleSelection children:layouts];
+    NSMutableArray<UIMenuElement *> *controls = [NSMutableArray arrayWithObject:layoutMenu];
+    if (dm_pad_custom_offered()) [controls addObject:touch_controls_menu()];
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
     BOOL placed = NO;
     DmLauncherModel *m = g_menu_model;
     if (m) {
         for (NSString *sec in m.sections) {
             NSMutableArray<UIMenuElement *> *rows = [NSMutableArray array];
-            if ([sec isEqualToString:@"Controls"]) { [rows addObject:layoutMenu]; placed = YES; }
+            if ([sec isEqualToString:@"Controls"]) { [rows addObjectsFromArray:controls]; placed = YES; }
             for (DmSetting *s in [m inSection:sec]) {
-                if (s.disabled) continue;
-                if (([s.kind isEqualToString:@"choice"] || [s.kind isEqualToString:@"toggle"]) && dm_setting_live(s.env.UTF8String, NULL)) {
+                if (s.disabled || !dm_setting_live(s.env.UTF8String, NULL)) continue;
+                if ([s.kind isEqualToString:@"choice"] || [s.kind isEqualToString:@"toggle"]) {
                     [rows addObject:game_menu_row(m, s)];
+                } else if ([s.kind isEqualToString:@"range"]) {
+                    UIMenuElement *rng = game_menu_range(m, s);
+                    if (rng) [rows addObject:rng];
                 }
             }
             if (rows.count) [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:rows]];
         }
     }
-    if (!placed) [items insertObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[layoutMenu]] atIndex:0];
+    if (!placed) [items insertObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:controls] atIndex:0];
     if (prewarm_upload_available()) {
         BOOL enabled = prewarm_upload_enabled();
         UIAction *upload = [UIAction actionWithTitle:kPrewarmUploadLabel image:nil identifier:nil handler:^(UIAction *act) {
@@ -906,6 +1102,11 @@ static NSArray<UIMenuElement *> *game_menu_items(void) {
         upload.subtitle = kPrewarmUploadDetail;
         [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[upload]]];
     }
+    UIAction *shot = [UIAction actionWithTitle:game_menu_text(4, @"Take Screenshot")
+                                         image:[UIImage systemImageNamed:@"camera"]
+                                    identifier:nil
+                                       handler:^(UIAction *act) { front_screenshot_take(); }];
+    [items insertObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[shot]] atIndex:0];
     return items;
 }
 
@@ -999,13 +1200,15 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
 }
 - (void)dealloc { [self.timer invalidate]; }
 - (BOOL)hasPrewarm { return prewarm_manifest_available() || prewarm_upload_available(); }
-- (NSInteger)cloudSection { return self.m.sections.count; }
-- (NSInteger)prewarmSection { return self.hasPrewarm ? (NSInteger)self.m.sections.count + 1 : -1; }
-- (NSInteger)resetSection { return self.m.sections.count + (self.hasPrewarm ? 2 : 1); }
-- (NSInteger)memSection { return self.m.sections.count + (self.hasPrewarm ? 3 : 2); }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return self.m.sections.count + (self.hasPrewarm ? 4 : 3); }
+- (NSInteger)userSection { return self.m.sections.count; }
+- (NSInteger)cloudSection { return self.m.sections.count + 1; }
+- (NSInteger)prewarmSection { return self.hasPrewarm ? (NSInteger)self.m.sections.count + 2 : -1; }
+- (NSInteger)resetSection { return self.m.sections.count + (self.hasPrewarm ? 3 : 2); }
+- (NSInteger)memSection { return self.m.sections.count + (self.hasPrewarm ? 4 : 3); }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return self.m.sections.count + (self.hasPrewarm ? 5 : 4); }
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)sec {
     if (sec < (NSInteger)self.m.sections.count) return (NSInteger)[self itemsInSection:sec].count;
+    if (sec == self.userSection) return 1;
     if (sec == self.cloudSection) return self.cloudFolder.length ? 2 : 1;
     if (sec == self.prewarmSection) return (prewarm_manifest_available() ? 1 : 0) + (prewarm_upload_available() ? 1 : 0);
     if (sec == self.resetSection) return 1;
@@ -1013,10 +1216,16 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
 }
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)sec {
     if (sec < (NSInteger)self.m.sections.count) return [self itemsInSection:sec].count ? self.m.sections[sec] : nil;
+    if (sec == self.userSection) return @"User";
     if (sec == self.cloudSection) return @"Cloud saves";
     return nil;
 }
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)sec {
+    if (sec == self.userSection) {
+        NSString *fixed = account_fixed_env();
+        if (fixed) return [NSString stringWithFormat:@"Locked to DM_USER=%@ by environment or env.txt.", fixed];
+        return @"Each user keeps separate local and iCloud saves.";
+    }
     if (sec == self.cloudSection) {
         if (self.cloudStale) return @"The saved folder bookmark expired (e.g. after re-signing). Pick your iCloud Drive folder again to resume syncing.";
         return @"Pick a folder in iCloud Drive to sync saves across devices.";
@@ -1027,10 +1236,142 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
     return nil;
 }
 
+- (void)promptAddUser {
+    unsigned mask = dm_account_users_reload();
+    int nextNum = kAccountMaxUsers;
+    for (int i = 1; i < kAccountMaxUsers; i++) {
+        if (!(mask & (1u << i))) { nextNum = i + 1; break; }
+    }
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Add User"
+        message:[NSString stringWithFormat:@"Optional nickname (up to 32 UTF-8 bytes). Leave blank for Player %d.", nextNum]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = [NSString stringWithFormat:@"Player %d", nextNum];
+        tf.autocapitalizationType = UITextAutocapitalizationTypeWords;
+    }];
+    __weak DmSettingsVC *w = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"Add" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+        DmSettingsVC *me = w; if (!me) return;
+        NSString *trimmed = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+        if (trimmed.length && !dm_account_nick_valid(trimmed.UTF8String)) {
+            [me showUserError:@"Invalid name" message:@"Names must be 1 to 32 UTF-8 bytes without control characters."];
+            return;
+        }
+        int slot = dm_account_add_user(trimmed.length ? trimmed.UTF8String : NULL);
+        if (slot < 0) {
+            [me showUserError:@"Could not add user" message:@"The user could not be saved."];
+            return;
+        }
+        account_select_slot(slot);
+        [me.tableView reloadSections:[NSIndexSet indexSetWithIndex:me.userSection] withRowAnimation:UITableViewRowAnimationNone];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)promptRenameUser:(int)slot {
+    NSString *defName = slot == 0 ? @"Player" : [NSString stringWithFormat:@"Player %d", slot + 1];
+    NSMutableString *msg = [NSMutableString stringWithFormat:@"Up to 32 UTF-8 bytes. Leave blank for %@.", defName];
+    if (slot == 0) {
+        const char *nick = getenv("DM_NICK");
+        if (nick && *nick) [msg appendString:@" DM_NICK in the environment currently overrides User 1."];
+    }
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Rename User %d", slot + 1]
+        message:msg
+        preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = account_custom_nickname(slot);
+        tf.placeholder = defName;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeWords;
+    }];
+    __weak DmSettingsVC *w = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+        DmSettingsVC *me = w; if (!me) return;
+        NSString *trimmed = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+        if (trimmed.length && !dm_account_nick_valid(trimmed.UTF8String)) {
+            [me showUserError:@"Invalid name" message:@"Names must be 1 to 32 UTF-8 bytes without control characters."];
+            return;
+        }
+        if (dm_account_set_nickname(slot, trimmed.length ? trimmed.UTF8String : NULL) != 0) {
+            [me showUserError:@"Could not rename user" message:@"The name could not be saved."];
+            return;
+        }
+        [me.tableView reloadSections:[NSIndexSet indexSetWithIndex:me.userSection] withRowAnimation:UITableViewRowAnimationNone];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)showUserError:(NSString *)title message:(NSString *)msg {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (UIMenu *)userPickerMenu {
+    unsigned mask = dm_account_users_reload();
+    int cur = account_effective_slot();
+    NSMutableArray<UIAction *> *picks = [NSMutableArray array];
+    int count = 0;
+    __weak DmSettingsVC *w = self;
+    for (int slot = 0; slot < kAccountMaxUsers; slot++) {
+        if (!(mask & (1u << slot))) continue;
+        count++;
+        NSString *title = [NSString stringWithFormat:@"%d. %@", slot + 1, account_nickname(slot)];
+        UIAction *a = [UIAction actionWithTitle:title image:nil identifier:nil handler:^(UIAction *act) {
+            DmSettingsVC *me = w; if (!me) return;
+            account_select_slot(slot);
+            [me.tableView reloadSections:[NSIndexSet indexSetWithIndex:me.userSection] withRowAnimation:UITableViewRowAnimationNone];
+        }];
+        a.state = (slot == cur) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [picks addObject:a];
+    }
+    NSMutableArray<UIMenuElement *> *groups = [NSMutableArray arrayWithObject:
+        [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:picks]];
+    NSMutableArray<UIAction *> *manage = [NSMutableArray array];
+    [manage addObject:[UIAction actionWithTitle:@"Rename Current User…" image:[UIImage systemImageNamed:@"pencil"] identifier:nil handler:^(UIAction *act) {
+        [w promptRenameUser:cur];
+    }]];
+    if (count < kAccountMaxUsers && mask != 0) {
+        [manage addObject:[UIAction actionWithTitle:@"Add User…" image:[UIImage systemImageNamed:@"person.badge.plus"] identifier:nil handler:^(UIAction *act) {
+            [w promptAddUser];
+        }]];
+    }
+    [groups addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:manage]];
+    return [UIMenu menuWithTitle:@"" image:nil identifier:nil options:0 children:groups];
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     c.selectionStyle = UITableViewCellSelectionStyleNone;
     UIView *v = c.contentView; UILayoutGuide *g = v.layoutMarginsGuide;
+
+    if (ip.section == self.userSection) {
+        BOOL locked = account_fixed_env() != nil;
+        int cur = account_effective_slot();
+        UIStackView *lab = label_stack(@"Active user", nil, locked);
+        UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+        cfg.title = account_nickname(cur);
+        cfg.baseForegroundColor = UIColor.secondaryLabelColor;
+        cfg.image = [UIImage systemImageNamed:@"chevron.up.chevron.down" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]];
+        cfg.imagePlacement = NSDirectionalRectEdgeTrailing; cfg.imagePadding = 5; cfg.contentInsets = NSDirectionalEdgeInsetsMake(6, 6, 6, 0);
+        cfg.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) {
+            NSMutableDictionary *mm = [a mutableCopy]; mm[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleBody]; return mm;
+        };
+        UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+        b.showsMenuAsPrimaryAction = YES; b.changesSelectionAsPrimaryAction = NO; b.enabled = !locked;
+        b.menu = [self userPickerMenu];
+        b.translatesAutoresizingMaskIntoConstraints = NO;
+        [b setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [v addSubview:lab]; [v addSubview:b];
+        [NSLayoutConstraint activateConstraints:@[
+            [lab.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [lab.topAnchor constraintEqualToAnchor:g.topAnchor],
+            [lab.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
+            [b.leadingAnchor constraintGreaterThanOrEqualToAnchor:lab.trailingAnchor constant:12],
+            [b.trailingAnchor constraintEqualToAnchor:g.trailingAnchor], [b.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
+            [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]]];
+        return c;
+    }
 
     if (ip.section == self.cloudSection) {
         c.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -1340,6 +1681,7 @@ static UIImage *app_icon(void) {
     if (rot) dm_rotation_set(rot.UTF8String);
 }
 - (void)startWithChoice:(NSString *)choice {
+    account_apply_to_env();
     if (choice.length) {
         setenv("DM_SAVE_SYNC_CHOICE", choice.UTF8String, 1);
         fprintf(stderr, "launcher: DM_SAVE_SYNC_CHOICE=%s\n", choice.UTF8String);
@@ -1349,14 +1691,16 @@ static UIImage *app_icon(void) {
 - (void)checkCloudAndPlay {
     if (self.checkingSync) return;
     dm_cloud_saves_env();
-    const char *save = getenv("DM_SAVE"), *syncDir = getenv("DM_SAVE_SYNC"), *title = dm_save_title();
-    if (!save || !*save || !syncDir || !*syncDir || !strcmp(syncDir, "0") || !title || !*title) { [self startWithChoice:nil]; return; }
+    int slot = account_effective_slot();
+    NSString *saveStr = account_save_dir(slot);
+    const char *syncDir = getenv("DM_SAVE_SYNC"), *title = dm_save_title();
+    if (!saveStr.length || !syncDir || !*syncDir || !strcmp(syncDir, "0") || !title || !*title) { [self startWithChoice:nil]; return; }
     self.checkingSync = YES;
     self.playButton.enabled = NO;
-    NSString *saveStr = @(save), *syncStr = @(syncDir), *titleStr = @(title);
+    NSString *syncStr = @(syncDir), *titleStr = @(title);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         char buf[1024] = "";
-        int rc = save_sync_report(saveStr.UTF8String, titleStr.UTF8String, syncStr.UTF8String, 60000, buf, sizeof buf);
+        int rc = save_sync_report_user(saveStr.UTF8String, titleStr.UTF8String, syncStr.UTF8String, slot, 60000, buf, sizeof buf);
         NSString *line = rc == 0 ? @(buf) : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             self.checkingSync = NO;
@@ -1475,7 +1819,7 @@ bool dm_show_launcher(void *view_controller, void (*done)(void)) {
     DmLauncherModel *model = [[DmLauncherModel alloc] initWith:settings];
     g_menu_model = model;
     const char *off = getenv("DM_LAUNCHER");
-    if (off && !strcmp(off, "0")) { fprintf(stderr, "launcher: off (DM_LAUNCHER=0)\n"); [model applySaved]; return false; }
+    if (off && !strcmp(off, "0")) { fprintf(stderr, "launcher: off (DM_LAUNCHER=0)\n"); account_apply_to_env(); [model applySaved]; return false; }
     UIViewController *parent = (__bridge UIViewController *)view_controller;
     DmLauncherVC *vc = [DmLauncherVC new]; vc.m = model; vc.modalPresentationStyle = UIModalPresentationFullScreen;
     __weak DmLauncherVC *wvc = vc; __block BOOL started = NO;
