@@ -222,15 +222,20 @@ public enum AppUpdater {
         return (best, isNewer)
     }
 
+    /// Builds the GitHub Releases API request without local URL cache reuse.
+    public static func makeReleasesRequest(url: URL = defaultReleasesURL) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("NxNativeGUI", forHTTPHeaderField: "User-Agent")
+        return req
+    }
+
     /// Queries GitHub Releases for the latest macOS GUI release.
     public static func checkLatestRelease(
         currentBuildNumber: UInt64?,
         releasesURL: URL = defaultReleasesURL
     ) async throws -> (latest: AppReleaseInfo?, isNewer: Bool) {
-        var req = URLRequest(url: releasesURL)
-        req.timeoutInterval = 20
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("NxNativeGUI", forHTTPHeaderField: "User-Agent")
+        let req = makeReleasesRequest(url: releasesURL)
 
         let data: Data
         let response: URLResponse
@@ -406,16 +411,18 @@ public enum AppUpdater {
     public static func launchSwapAndRelaunchHelper(
         targetAppURL: URL,
         stagedAppURL: URL,
-        currentPID: Int32 = ProcessInfo.processInfo.processIdentifier
+        currentPID: Int32 = ProcessInfo.processInfo.processIdentifier,
+        relaunch: Bool = true
     ) throws {
         let target = targetAppURL.standardizedFileURL
         let staged = stagedAppURL.standardizedFileURL
         let backup = target.deletingLastPathComponent()
             .appendingPathComponent(".NxNative-backup-\(UUID().uuidString).app")
 
-        // All paths are passed as positional argv ($1..$4), never interpolated into shell syntax.
+        // All paths are passed as positional argv ($1..$5), never interpolated into shell syntax.
         let script = """
-        pid="$1"; target="$2"; staged="$3"; backup="$4"
+        trap '' HUP
+        pid="$1"; target="$2"; staged="$3"; backup="$4"; relaunch="$5"
         i=0
         while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 200 ]; do
             sleep 0.1
@@ -435,12 +442,15 @@ public enum AppUpdater {
             exit 1
         fi
         rm -rf "$backup"
-        /usr/bin/open -n "$target"
+        touch "$target"
+        if [ "$relaunch" = "1" ]; then
+            /usr/bin/open -n "$target"
+        fi
         """
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = ["-c", script, "--", "\(currentPID)", target.path, staged.path, backup.path]
+        proc.arguments = ["-c", script, "--", "\(currentPID)", target.path, staged.path, backup.path, relaunch ? "1" : "0"]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
