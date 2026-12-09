@@ -720,17 +720,45 @@ def one(item, tmp):
         else: errs.append(f'{st}: {r}')
     return out or [(key, None, errs, None, where)]
 
+def _link_metallib(sdk, airs, lib, cwd=None):
+    rels = [os.path.relpath(x, cwd) for x in airs] if cwd else list(airs)
+    if os.name == 'nt' and sum(len(x) + 1 for x in rels) > 26000 and len(rels) > 2:
+        parts = []
+        batch, blen = [], 0
+        for r in rels:
+            if batch and blen + len(r) + 1 > 24000:
+                p = f'{lib}.part{len(parts)}.metallib'
+                subprocess.run(['xcrun', '-sdk', sdk, 'metallib', *batch, '-o', os.path.abspath(p)], check=True, cwd=cwd)
+                parts.append(os.path.abspath(p)); batch, blen = [], 0
+            batch.append(r); blen += len(r) + 1
+        if batch:
+            p = f'{lib}.part{len(parts)}.metallib'
+            subprocess.run(['xcrun', '-sdk', sdk, 'metallib', *batch, '-o', os.path.abspath(p)], check=True, cwd=cwd)
+            parts.append(os.path.abspath(p))
+        try:
+            _link_metallib(sdk, parts, lib, cwd=None)
+        finally:
+            for p in parts:
+                try: os.unlink(p)
+                except OSError: pass
+        return
+    subprocess.run(['xcrun', '-sdk', sdk, 'metallib', *rels, '-o', os.path.abspath(lib)], check=True, cwd=cwd)
+
+
 def metallib(msls, out, sdk, extra):
+    import dmsh_pch
     os.makedirs(out, exist_ok=True)
+    metal_cmd = ['xcrun', '-sdk', sdk, 'metal', '-c', '-fpreserve-invariance', '-fwrapv', *extra]
     def comp(m):
         a = m[:-6] + f'.{sdk}.air'
         # -fwrapv: signed integer overflow wraps, as GLSL's (and SPIR-V's) integer arithmetic does; in MSL it is undefined and the compiler folds around it (dmsh_chain.py MAC_METAL)
-        r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fpreserve-invariance', '-fwrapv', *extra, m, '-o', a], capture_output=True, text=True)
-        if r.returncode: red(f'{m}: metal compile failed: {r.stderr.strip()[:400]}')
+        try: dmsh_pch.compile(metal_cmd, m, a)
+        except subprocess.CalledProcessError as e: red(f'{m}: metal compile failed: {(e.stderr or b"").decode("utf-8", "replace").strip()[:400]}')
         return a
     with cf.ThreadPoolExecutor(os.cpu_count()) as ex: airs = list(ex.map(comp, msls))
     lib = os.path.join(out, 'gl_shaders.metallib')
-    subprocess.run(['xcrun', '-sdk', sdk, 'metallib', *airs, '-o', lib], check=True)
+    base = os.path.commonpath([os.path.dirname(x) for x in airs])
+    _link_metallib(sdk, airs, lib, cwd=base)
     return lib
 
 def capture_shader(stage, path, out):

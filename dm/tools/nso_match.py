@@ -56,56 +56,69 @@ class Image:
         from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
         self.image, self.text_end = image, text_end
         self.md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); self.md.detail = True
+        self.md_lite = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
         self.bodies, self.fingerprints = {}, {}
         try:
             ranges = fde_ranges(image)
         except (AssertionError, ValueError, IndexError, struct.error) as e:
             raise MatchError(f'cannot read function boundaries: {e}') from e
         self.functions = {}
+        self.by_size = {}
         for start, end in ranges:
             if not 0 <= start < end <= min(text_end, len(image)) or start % 4 or end % 4: continue
             if start in self.functions and self.functions[start] != end:
                 raise MatchError(f'conflicting function boundaries at {start:#x}')
             self.functions[start] = end
+            self.by_size.setdefault(end - start, []).append(start)
+        self._sorted_starts = sorted(self.functions)
         self.imports = None
+        self._plt_by_name = None
 
     def _body(self, start):
         if start in self.bodies: return self.bodies[start]
         end = self.functions[start]
         code = self.image[start:end]
-        words = list(struct.unpack('<' + 'I' * (len(code) // 4), code))
+        nwords = len(code) // 4
+        words = list(struct.unpack('<' + 'I' * nwords, code))
         # Decoded as brk so that the rest of the function can be read; the digest below still covers the word itself
-        decode = struct.pack('<' + 'I' * len(words), *(BRK if w == TRAP_WORD else w for w in words))
-        ins = list(self.md.disasm(decode, start))
-        if len(ins) * 4 != len(code): raise MatchError(f'undecodable function at {start:#x}')
+        if TRAP_WORD in words:
+            decode = struct.pack('<' + 'I' * nwords, *(BRK if w == TRAP_WORD else w for w in words))
+        else:
+            decode = bytes(code)
+        ins_lite = list(self.md_lite.disasm_lite(decode, start))
+        if len(ins_lite) != nwords: raise MatchError(f'undecodable function at {start:#x}')
         normalized, branches = words.copy(), []
-        for i, (w, op) in enumerate(zip(words, ins)):
+        for i, w in enumerate(words):
+            addr = start + i * 4
             branch = _relative(w)
             if branch:
-                mask, delta = branch; target = op.address + delta
+                mask, delta = branch; target = addr + delta
                 if not start <= target < end:
                     normalized[i] &= ~mask
                     branches.append((i * 4, target))
             elif w & 0x1f000000 == 0x10000000:  # ADR / ADRP
                 delta = _signed(((w >> 29) & 3) | ((w >> 5) & 0x7ffff) << 2, 21)
-                if w & 0x80000000 or not start <= op.address + delta < end:
+                if w & 0x80000000 or not start <= addr + delta < end:
                     normalized[i] &= 0x9f00001f
             elif w & 0x3b000000 == 0x18000000:  # literal load
-                target = op.address + _signed((w >> 5) & 0x7ffff, 19) * 4
+                target = addr + _signed((w >> 5) & 0x7ffff, 19) * 4
                 if not start <= target < end: normalized[i] &= 0xff00001f
             if w & 0x9f000000 != 0x90000000: continue
             rd = w & 31
-            for j in range(i + 1, min(i + 9, len(words))):
+            rd_names = (f'x{rd}', f'w{rd}', {29: 'fp', 30: 'lr'}.get(rd, ''))
+            for j in range(i + 1, min(i + 9, nwords)):
                 u = words[j]
                 # The low part of an ADRP address, not an ordinary member offset.
                 if ((u & 0xffc00000 == 0x91000000 or u & 0x3b000000 == 0x39000000)
                         and (u >> 5) & 31 == rd):
                     normalized[j] &= ~0x3ffc00
                     break
-                if _relative(u) or ins[j].mnemonic in ('br', 'blr', 'ret'): break
-                _, writes = ins[j].regs_access()
-                if any(ins[j].reg_name(r) in (f'x{rd}', f'w{rd}', {29: 'fp', 30: 'lr'}.get(rd, '')) for r in writes): break
-        digest = hashlib.sha256(struct.pack('<' + 'I' * len(normalized), *normalized)).hexdigest()
+                if _relative(u) or ins_lite[j][2] in ('br', 'blr', 'ret'): break
+                # Only decode detail=True on the rare single instruction inside an ADRP window
+                op_j = next(self.md.disasm(decode[j * 4:j * 4 + 4], start + j * 4))
+                _, writes = op_j.regs_access()
+                if any(op_j.reg_name(r) in rd_names for r in writes): break
+        digest = hashlib.sha256(struct.pack('<' + 'I' * nwords, *normalized)).hexdigest()
         self.bodies[start] = digest, branches
         return digest, branches
 
@@ -143,17 +156,43 @@ class Image:
                 if (c >> 10) & 0xfff == lo: return self._import_slots().get(page + lo)
         return None
 
+    def _plt_targets(self, name):
+        """Find all PLT stub addresses in .text that jump to the imported symbol name."""
+        if self._plt_by_name is None:
+            self._plt_by_name = {}
+            limit = min(self.text_end, len(self.image))
+            br_x17 = b'\x20\x02\x1f\xd6'
+            pos = self.image.find(br_x17, 12, limit)
+            while pos >= 0:
+                if (pos & 3) == 0:
+                    stub = pos - 12
+                    sym = self._plt_import(stub)
+                    if sym: self._plt_by_name.setdefault(sym, set()).add(stub)
+                pos = self.image.find(br_x17, pos + 4, limit)
+        return self._plt_by_name.get(name, ())
+
     def callers(self, name):
         """{function start: [offsets in it of each bl to the imported symbol name]}: the complete unwind functions that call it directly"""
-        out, plt = {}, {}
-        words = memoryview(bytes(self.image[:min(self.text_end, len(self.image)) // 4 * 4])).cast('I')
-        for start, end in self.functions.items():
-            for i in range(start // 4, end // 4):
-                w = words[i]
-                if w & 0xfc000000 != 0x94000000: continue
-                target = 4 * i + _signed(w & 0x3ffffff, 26) * 4
-                if target not in plt: plt[target] = self._plt_import(target) == name
-                if plt[target]: out.setdefault(start, []).append(4 * i - start)
+        import bisect, re
+        targets = self._plt_targets(name)
+        if not targets: return {}
+        limit = (min(self.text_end, len(self.image)) // 4) * 4
+        # Scan top bytes (0x94..0x97 = BL) via C-speed regex on strided top-byte slice
+        tops = bytes(memoryview(self.image)[3:limit:4])
+        words = memoryview(self.image)[:limit].cast('I')
+        starts = self._sorted_starts
+        funcs = self.functions
+        out = {}
+        for m in re.finditer(rb'[\x94-\x97]', tops):
+            i = m.start()
+            w = words[i]
+            pc = 4 * i
+            if pc + _signed(w & 0x3ffffff, 26) * 4 in targets:
+                idx = bisect.bisect_right(starts, pc) - 1
+                if idx >= 0:
+                    st = starts[idx]
+                    if pc < funcs[st]:
+                        out.setdefault(st, []).append(pc - st)
         return out
 
     def _callee(self, target):
@@ -199,11 +238,22 @@ class Image:
         self.match_patch(rule)
         return rule
 
-    def locate(self, size, fingerprints):
+    def locate(self, size, fingerprints, cuts=None):
         """The start of the one function of this size with one of these fingerprints; MatchError unless exactly one matches"""
+        # Safe byte prefilter: any 4-byte-aligned non-PC-relative, non-ADRP-lo cut word is hashed unmasked into _body(),
+        # so a function whose bytes differ at such a cut can never produce a matching fingerprint.
+        prefilters = []
+        if cuts:
+            for delta, old, _, _ in cuts:
+                ob = bytes.fromhex(old)
+                if delta % 4 == 0 and len(ob) == 4:
+                    w = struct.unpack('<I', ob)[0]
+                    if not _pc_relative(w) and (w & 0xffc00000) != 0x91000000 and (w & 0x3b000000) != 0x39000000:
+                        prefilters.append((delta, ob))
         matches = []
-        for start, end in self.functions.items():
-            if end - start != size: continue
+        img = self.image
+        for start in self.by_size.get(size, ()):
+            if prefilters and any(img[start + d:start + d + 4] != ob for d, ob in prefilters): continue
             try: digest = self.fingerprint(start)
             except MatchError: continue
             if digest in fingerprints: matches.append(start)
@@ -214,7 +264,7 @@ class Image:
         """The start of a rule's function, directly by fingerprint or through its unique called_by direct call."""
         caller = rule.get('called_by')
         if caller is None:
-            return self.locate(rule['size'], rule['fingerprints'])
+            return self.locate(rule['size'], rule['fingerprints'], cuts=rule.get('cuts'))
         site = self.locate(caller['size'], caller['fingerprints']) + caller['call']
         word, = struct.unpack_from('<I', self.image, site)
         if word & 0xfc000000 != 0x94000000:

@@ -375,6 +375,39 @@ class Store(_Files):
             except sqlite3.DatabaseError as e:
                 if not self._damage(e): raise
 
+    def put_many(self, items, when=None):
+        """Insert [(name, bytes), ...] in one transaction while hashing and zstd-compressing blobs outside self.lock."""
+        if self.full or not items: return
+        prepared = []
+        v2 = self.v2
+        with self._reader() as rdb:
+            for name, data in items:
+                digest = hashlib.blake2b(data, digest_size=16).digest()
+                encoded = None
+                if v2:
+                    exists = False
+                    if rdb is not None:
+                        try: exists = bool(rdb.execute('SELECT 1 FROM blob WHERE hash=?', (digest,)).fetchone())
+                        except sqlite3.Error: pass
+                    if not exists: encoded = _encode(data)
+                prepared.append((name, data, digest, encoded))
+        ts = time.time() if when is None else when
+        with self.lock:
+            try:
+                with self.batch():
+                    for name, data, digest, encoded in prepared:
+                        row = self.db.execute('SELECT id FROM blob WHERE hash=?', (digest,)).fetchone()
+                        if row: blob = row[0]
+                        elif self.v2:
+                            codec, payload = encoded if encoded is not None else _encode(data)
+                            blob = self.db.execute('INSERT INTO blob(hash, codec, payload) VALUES(?, ?, ?)', (digest, codec, payload)).lastrowid
+                        else:
+                            blob = self.db.execute('INSERT INTO blob(hash, data) VALUES(?, ?)', (digest, data)).lastrowid
+                        self.db.execute('INSERT OR REPLACE INTO entry(name, blob, mtime) VALUES(?, ?, ?)', (name, blob, ts))
+            except sqlite3.OperationalError as e: self._unwritable(e)
+            except sqlite3.DatabaseError as e:
+                if not self._damage(e): raise
+
     def put(self, name, data, when=None):
         """An entry's bytes, replacing what it held. A cache that cannot be written (a full drive) is one [RED] line: the build goes on without it, and the batch this write was part of is rolled back"""
         if self.full: return   # inside a failed batch, a write would land outside it: SQLite may have rolled the transaction back already
@@ -585,15 +618,47 @@ class Served:
     OPS = ('get', 'get_raw', 'has', 'names', 'blob_ids', 'put', 'put_link', 'put_blob', 'delete_prefix')
 
     def __init__(self, store, n):
-        ctx = multiprocessing.get_context('fork')
-        self.store, self.pipes, self.taken = store, [ctx.Pipe() for _ in range(n)], ctx.Value('i', 0)
+        self.store = store
+        self._listener = None
+        self._authkey = None
+        self._started = False
+        if os.name == 'nt':
+            import multiprocessing.connection as _mpc
+            self._authkey = os.urandom(32)
+            self._listener = _mpc.Listener(('127.0.0.1', 0), authkey=self._authkey, backlog=max(16, n * 2))
+            self.pipes, self.taken = [], None
+            self.start()   # safe on Windows (no fork): lets spawned workers connect during init
+        else:
+            ctx = multiprocessing.get_context('fork')
+            self.pipes, self.taken = [ctx.Pipe() for _ in range(n)], ctx.Value('i', 0)
+
+    def connect_info(self):
+        return (self._listener.address, self._authkey, self.store.v2, self.store.resets)
+
+    def _accept_loop(self):
+        while self._listener is not None:
+            try: conn = self._listener.accept()
+            except (OSError, EOFError): return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
     def start(self):
+        if self._started: return
+        self._started = True
+        if self._listener is not None:
+            threading.Thread(target=self._accept_loop, daemon=True).start()
+            return
         for here, there in self.pipes:
             there.close()   # so that a dead worker ends its thread's read
             threading.Thread(target=self._serve, args=(here,), daemon=True).start()
 
+    def close(self):
+        lst, self._listener = self._listener, None
+        if lst is not None:
+            with contextlib.suppress(OSError): lst.close()
+
     def worker(self):
+        if self._listener is not None:
+            return Remote.connect(self.connect_info())
         with self.taken.get_lock(): i = self.taken.value; self.taken.value += 1
         for j, (here, there) in enumerate(self.pipes):
             here.close()
@@ -603,7 +668,9 @@ class Served:
     def _serve(self, conn):
         try:
             with contextlib.suppress(_Gone, EOFError, OSError): self._calls(conn, False)
-        finally: self.store.forget()
+        finally:
+            with contextlib.suppress(OSError): conn.close()
+            self.store.forget()
 
     def _calls(self, conn, inside):   # answers a worker's calls: until its end closes, or inside its batch until the batch ends
         s = self.store
@@ -631,6 +698,15 @@ class Remote(_Files):
     """A worker's store (Served.worker): each call is made by the process that opened the file; compression, decompression and hashing run in the worker process"""
     def __init__(self, conn, v2=True, resets=0): self.conn, self.v2, self.lock, self.inside, self.full, self.resets = conn, v2, threading.RLock(), False, False, resets
 
+    @classmethod
+    def connect(cls, info):
+        import multiprocessing.connection as _mpc
+        addr, authkey, v2, resets = info
+        return cls(_mpc.Client(addr, authkey=authkey), v2, resets)
+
+    def close(self):
+        with contextlib.suppress(OSError): self.conn.close()
+
     def _call(self, op, *args):
         with self.lock:
             self.conn.send((op, args)); ok, value, self.full, self.resets = self.conn.recv()
@@ -648,6 +724,11 @@ class Remote(_Files):
     def has(self, name): return self._call('has', name)
     def names(self, prefix): return self._call('names', prefix)
     def blob_ids(self, prefix): return self._call('blob_ids', prefix)
+
+    def put_many(self, items, when=None):
+        if self.full or not items: return
+        with self.batch():
+            for name, data in items: self.put(name, data, when)
 
     def put(self, name, data, when=None):
         if self.full: return

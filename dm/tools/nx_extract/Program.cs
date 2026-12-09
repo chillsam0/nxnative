@@ -518,11 +518,14 @@ static class P {
         IFileSystem fs = open?.Invoke();
         var root = new ImageEntry { Path = "/", Name = Array.Empty<byte>(), Directory = true };
         var byPath = new Dictionary<string, ImageEntry>(StringComparer.Ordinal) { ["/"] = root };
+        var readOrder = new List<ImageEntry>();
         if (fs != null) foreach (DirectoryEntryEx e in fs.EnumerateEntries("*", SearchOptions.RecurseSubdirectories)) {
             string path = e.FullPath.TrimEnd('/'); if (path.Length == 0) continue;
             byte[] name = System.Text.Encoding.UTF8.GetBytes(path.Substring(path.LastIndexOf('/') + 1));
             if (name.Length == 0 || name.Length > 0x300) throw new IOException($"invalid RomFS name length: {path}");
-            byPath.Add(path, new ImageEntry { Path = path, Name = name, Directory = e.Type == DirectoryEntryType.Directory, Size = e.Size });
+            var ent = new ImageEntry { Path = path, Name = name, Directory = e.Type == DirectoryEntryType.Directory, Size = e.Size };
+            byPath.Add(path, ent);
+            if (!ent.Directory) readOrder.Add(ent);
         }
         foreach (var e in byPath.Values) {
             if (e == root) continue;
@@ -537,10 +540,11 @@ static class P {
         Directory.CreateDirectory(Path.GetDirectoryName(dst));
         string part = dst + ".part"; long files = 0, bytes = 0; int damaged = g_damaged.Count;
         try {
-            using (var output = File.Create(part)) using (var writer = new BinaryWriter(output)) {
+            // 4 MiB FileStream buffer + read files in RomFS enumeration order to avoid thrashing LibHac's 4-block IVFC cache
+            using (var output = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None, 4 << 20))
+            using (var writer = new BinaryWriter(output)) {
                 writer.Write(new byte[32]); byte[] buffer = new byte[4 << 20];
-                foreach (var e in entries) {
-                    if (e.Directory) continue;
+                foreach (var e in readOrder) {
                     e.A = (ulong)output.Position; e.B = (ulong)e.Size; files++; bytes += e.Size;
                     using var f = new UniqueRef<IFile>();
                     OpenArchiveFile(fs, ref f.Ref, e.Path);
@@ -557,13 +561,19 @@ static class P {
                     }
                 }
                 if (g_damaged.Count == damaged || g_allow) {
-                    long index = output.Position; using var names = new MemoryStream();
+                    long index = output.Position;
+                    using var idxBuf = new MemoryStream(entries.Count * 24);
+                    using var idxWriter = new BinaryWriter(idxBuf);
+                    using var names = new MemoryStream(entries.Count * 16);
                     foreach (var e in entries) {
-                        writer.Write(e.A); writer.Write(e.B); writer.Write(checked((uint)names.Position));
-                        writer.Write(checked((ushort)e.Name.Length)); writer.Write((byte)(e.Directory ? 0 : 1)); writer.Write((byte)(e.Damaged ? 1 : 0));
+                        idxWriter.Write(e.A); idxWriter.Write(e.B); idxWriter.Write(checked((uint)names.Position));
+                        idxWriter.Write(checked((ushort)e.Name.Length)); idxWriter.Write((byte)(e.Directory ? 0 : 1)); idxWriter.Write((byte)(e.Damaged ? 1 : 0));
                         names.Write(e.Name);
                     }
-                    names.Position = 0; names.CopyTo(output); long size = output.Position - index;
+                    idxWriter.Flush();
+                    idxBuf.Position = 0; idxBuf.CopyTo(output);
+                    names.Position = 0; names.CopyTo(output);
+                    long size = output.Position - index;
                     output.Position = 0; writer.Write(System.Text.Encoding.ASCII.GetBytes("DMROMFS1"));
                     writer.Write((ulong)index); writer.Write((ulong)size); writer.Write((ulong)entries.Count);
                 }

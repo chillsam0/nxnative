@@ -174,9 +174,14 @@ def _constant_names(cnst):
     return tuple(out)
 
 
+_CONSTANTS_CACHE = {}
+
+
 def constants(path):
     """{entry name: the names of the function constants it declares, a tuple, empty for none} of a .metallib, from its header: the function list (NAME tags) and each function's public
     metadata (a CNST tag lists its constants). Raises ValueError on a file it cannot read"""
+    ck = str(path)
+    if ck in _CONSTANTS_CACHE: return _CONSTANTS_CACHE[ck]
     with romfs.open(path, 'rb') as f: b = f.read(1 << 20)
     if b[:4] != b'MTLB' or len(b) < 0x58: raise ValueError(f'{path}: not a Metal library')
     fo, _, po, ps = struct.unpack_from('<QQQQ', b, 0x18)
@@ -196,7 +201,9 @@ def constants(path):
             size = struct.unpack_from('<I', b, p)[0]; t = tags(p + 4, p + 4 + size); consts.append(_constant_names(t[b'CNST']) if b'CNST' in t else ()); p += 4 + size
         if p != po + ps: raise ValueError(f'{path}: public metadata does not match the function list')
     except (struct.error, KeyError, UnicodeDecodeError) as e: raise ValueError(f'{path}: unreadable function list ({e})') from e
-    return dict(zip(names, consts))
+    res = dict(zip(names, consts))
+    _CONSTANTS_CACHE[ck] = res
+    return res
 
 
 def vertex_entry(vj, zero):
@@ -385,7 +392,7 @@ def library_digest(lib_dir, bases, computes=()):
         return lib.digest()
     names = sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {lib for lib, _ in computes})
     h = hashlib.sha256()
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:   # the libraries read and hashed on a few threads, their digests taken in order: the same key
+    with romfs.reuse_descriptors([lib_dir]), concurrent.futures.ThreadPoolExecutor(8) as pool:   # the libraries read and hashed on a few threads, their digests taken in order: the same key
         for name, d in zip(names, pool.map(digest, names)): h.update(name.encode() + b'\0'); h.update(d)
     return h.hexdigest()
 

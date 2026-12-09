@@ -6,7 +6,7 @@ Mario Tennis Fever's 50 KB engine needs 56-60 KB for macOS's Arial Unicode as it
 (docs/reference/services.md, "Shared font stand-ins sized for the game's font engines"). So every cut drops the hinting (fpgm, prep, cvt and each glyph's instructions) and the layout tables but kerning, and
 holds the characters of its type only, as Nintendo's set splits them; each takes a name of its own, as a game can load several types into one engine.
 Usage: make_shared_fonts.py out_dir [source.ttf]; needs fontTools (pip install fonttools)"""
-import os, sys
+import concurrent.futures as cf, os, sys
 from fontTools import subset
 from fontTools.ttLib import TTFont
 
@@ -57,15 +57,40 @@ def cut(src, out, chars, name):
     f.save(out)
     return len(have), f['maxp'].numGlyphs
 
+def _cut_job(args):
+    t, fn, name, src, out_path, chars = args
+    chars_n, glyphs = cut(src, out_path, chars, name)
+    return fn, t, chars_n, glyphs, os.path.getsize(out_path)
+
+
+def _ext_job(args):
+    out_path, letters, tools_dir = args
+    if tools_dir not in sys.path: sys.path.insert(0, tools_dir)
+    import make_ext_font
+    make_ext_font.build(out_path, letters)
+
+
 def build(out_dir, src=SOURCE, letters=LETTERS):
     os.makedirs(out_dir, exist_ok=True)
     sets = charsets()
-    for t, fn, name in TYPES:
-        chars, glyphs = cut(src, os.path.join(out_dir, fn), sets[t], name)
-        print('%s: type %d, %d characters, %d glyphs, %d bytes' % (fn, t, chars, glyphs, os.path.getsize(os.path.join(out_dir, fn))))
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import make_ext_font
-    make_ext_font.build(os.path.join(out_dir, EXT), letters)
+    tools_dir = os.path.dirname(os.path.abspath(__file__))
+    jobs = [(t, fn, name, src, os.path.join(out_dir, fn), sets[t]) for t, fn, name in TYPES]
+    ext_args = (os.path.join(out_dir, EXT), letters, tools_dir)
+    workers = min(len(jobs) + 1, os.cpu_count() or 1)
+    if workers > 1:
+        try:
+            with cf.ProcessPoolExecutor(max_workers=workers) as ex:
+                ext_fut = ex.submit(_ext_job, ext_args)
+                for fn, t, chars, glyphs, sz in ex.map(_cut_job, jobs):
+                    print('%s: type %d, %d characters, %d glyphs, %d bytes' % (fn, t, chars, glyphs, sz))
+                ext_fut.result()
+            return
+        except Exception:
+            pass
+    for job in jobs:
+        fn, t, chars, glyphs, sz = _cut_job(job)
+        print('%s: type %d, %d characters, %d glyphs, %d bytes' % (fn, t, chars, glyphs, sz))
+    _ext_job(ext_args)
 
 if __name__ == '__main__':
     if len(sys.argv) < 2: sys.exit(__doc__ or 'usage: make_shared_fonts.py out_dir [source.ttf]')

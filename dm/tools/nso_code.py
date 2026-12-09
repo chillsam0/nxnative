@@ -90,6 +90,10 @@ def fde_table(img):
         return [] if penc == 0xFF else _frame_entries(img, _read(img, o, penc, ehs)[0], ehs)
     if penc != 0xFF: _, s = _read(img, o, penc, ehs); o += s
     n, s = _read(img, o, cenc, ehs); o += s
+    if tenc == 0x3B:
+        return [(ehs + a, ehs + f) for a, f in struct.iter_unpack('<ii', memoryview(img)[o:o + n * 8])]
+    if tenc == 0x33:
+        return [(ehs + a, ehs + f) for a, f in struct.iter_unpack('<II', memoryview(img)[o:o + n * 8])]
     out = []
     for _ in range(n):
         a, s = _read(img, o, tenc, ehs); o += s
@@ -102,17 +106,25 @@ def fde_ranges(img):
     """Sorted [(start, end)] of every function the FDEs describe (pc begin and pc range, in the encoding the FDE's CIE gives)"""
     ehs, _ = eh_frame_hdr(img)
     cies = {}
-
+    u32 = struct.Struct('<I').unpack_from
+    i32_2 = struct.Struct('<ii').unpack_from
     out = []
     for _, f in fde_table(img):
         cptr = f + 4
-        cie = cptr - struct.unpack_from('<I', img, cptr)[0]
-        if cie not in cies: cies[cie] = _cie_encodings(img, cie, ehs)[0]
-        enc = cies[cie]
-        st, s = _read(img, f + 8, enc, ehs)
-        ln, _ = _read(img, f + 8 + s, enc & 0xF, ehs)
-        out.append((st, st + ln))
-    return sorted(out)
+        cie = cptr - u32(img, cptr)[0]
+        enc = cies.get(cie)
+        if enc is None:
+            enc = cies[cie] = _cie_encodings(img, cie, ehs)[0]
+        if enc == 0x1B:
+            v, ln = i32_2(img, f + 8)
+            st = f + 8 + v
+            out.append((st, st + ln))
+        else:
+            st, s = _read(img, f + 8, enc, ehs)
+            ln, _ = _read(img, f + 8 + s, enc & 0xF, ehs)
+            out.append((st, st + ln))
+    out.sort()
+    return out
 
 
 def landing_pads(img):
@@ -168,8 +180,26 @@ def data_blocks(img, text_end, md):
     for s, e in gaps:
         s, e = (s + 3) & ~3, e & ~3
         if e - s < DATA_MIN: continue
-        undecodable = sum(1 for a in range(s, e, 4) if next(md.disasm_lite(bytes(img[a:a + 4]), a), None) is None)
-        if undecodable * 4 > (e - s) // 4: out.append((s, e))
+        total_w = (e - s) // 4
+        thresh = total_w // 4
+        undecodable = 0
+        a = s
+        while a < e:
+            end = min(e, a + 0x10000)
+            last = a - 4
+            for addr, _, _, _ in md.disasm_lite(bytes(img[a:end]), a):
+                last = addr
+            if last + 4 < end:
+                undecodable += 1
+                a = last + 8
+            else:
+                a = end
+            if undecodable > thresh:
+                out.append((s, e))
+                break
+            rem_w = (e - a) // 4
+            if undecodable + rem_w <= thresh:
+                break
     return out
 
 

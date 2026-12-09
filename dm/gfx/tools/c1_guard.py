@@ -270,16 +270,25 @@ def memo_save(tool, answers):   # answers: [(digest, answer)] of this run; a mem
         except OSError: pass
 
 
-def _memo_start(memo):   # the pool's initializer
+def _memo_start(memo, reuse_roots=()):   # the pool's initializer
     global _memo
     _memo = memo
+    if reuse_roots:
+        # Keep RomFS image descriptors open inside each worker instead of open/stat/close per shader file
+        cm = romfs.reuse_descriptors(reuse_roots)
+        cm.__enter__()
 
 
 def memo_map(tool, worker, jobs):
     """pool.map of worker over jobs, every core, in order, with the memo given to each process; worker returns (digest or None, answer, its own value), and answers are strings without tabs
     or newlines. → the workers' own values"""
     memo = memo_load(tool)
-    with multiprocessing.Pool(initializer=_memo_start, initargs=(memo,)) as pool:   # map keeps the sorted order, so the list is the same as one core's
+    roots = []
+    if jobs:
+        first = jobs[0]
+        if isinstance(first, tuple) and first and isinstance(first[0], str): roots = [first[0]]
+        elif isinstance(first, str): roots = [os.path.dirname(first)]
+    with multiprocessing.Pool(initializer=_memo_start, initargs=(memo, tuple(roots))) as pool:   # map keeps the sorted order, so the list is the same as one core's
         results = pool.map(worker, jobs, chunksize=64)
     if memo is not None: memo_save(tool, [(digest, answer) for digest, answer, _ in results if digest])
     return [value for _, _, value in results]

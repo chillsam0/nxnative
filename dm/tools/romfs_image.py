@@ -14,7 +14,7 @@
 # Names are the guest names: a host name chosen on a case collision (.dm-case-N) is replaced by the one in its xattr, as hle_fs.c's guest_name does.
 # Usage: romfs_image.py [--reuse] <RomFS folder> <out image>   (written to <out>.part, renamed at the end)
 # --reuse checks the source tree's names and file metadata, the packer's version and the image's identity before keeping a previous image.
-import argparse, hashlib, json, os, struct, subprocess
+import argparse, hashlib, json, mmap, os, struct, subprocess
 from pathlib import Path
 
 MAGIC = b'DMROMFS1'
@@ -64,9 +64,13 @@ def file_identity(path):   # not st_dev: macOS numbers a volume when it mounts i
 def source_digest(src, ents):
     h = hashlib.sha256(Path(__file__).read_bytes())
     h.update(os.fsencode(os.path.realpath(src)) + b'\0')
+    pack = struct.Struct('<I?').pack
+    stat = os.stat
+    upd = h.update
     for name, path, isdir, _, _ in ents:
-        h.update(struct.pack('<I?', len(name), isdir)); h.update(name)
-        h.update(json.dumps(file_identity(path)).encode() + b'\0')
+        upd(pack(len(name), isdir)); upd(name)
+        s = stat(path)
+        upd(f'[{s.st_ino}, {s.st_size}, {s.st_mtime_ns}, {s.st_ctime_ns}]\0'.encode('ascii'))
     return h.hexdigest()
 
 
@@ -88,7 +92,7 @@ def layout(ents, end):
 def write(ents, dst, copy):
     """ents (entries(): [name, source, is dir, a, b], breadth-first) → dst + '.part'; copy(source, out) writes one file's bytes to out and returns how many. Fills in each file's a and b"""
     part = dst + '.part'
-    with open(part, 'wb') as out:
+    with open(part, 'wb', buffering=8 << 20) as out:
         out.write(b'\0' * HEAD.size)
         off = HEAD.size
         for e in ents:
@@ -232,13 +236,21 @@ FORMAT_HEADS = {'.zs': ((b'\x28\xb5\x2f\xfd', b'\xff\xff\xff\xff'), (b'\x50\x2a\
 
 def format_mismatches(img, progress=None):   # [(guest path, size, first 4 bytes)] of the image's files whose bytes do not start as their name promises (FORMAT_HEADS); empty files are left out. progress(done, total): every 4,096 files
     files = sorted((off, size, p) for p, (d, off, size) in read_index(img).items() if not d and size and os.path.splitext(p)[1].lower() in FORMAT_HEADS)
+    if not files: return []
     bad = []
     with open(img, 'rb') as f:
-        for k, (off, size, p) in enumerate(files):   # in image order: one pass forward over the disk
-            if progress and not k % 4096: progress(k, len(files))
-            f.seek(off); head = f.read(min(size, 4))   # not into the next file's bytes
-            if not any(len(head) == 4 and all(h & m == w & m for h, w, m in zip(head, want, mask)) for want, mask in FORMAT_HEADS[os.path.splitext(p)[1].lower()]):
-                bad.append((p, size, head))
+        try: mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        except (OSError, ValueError): mm = None
+        try:
+            for k, (off, size, p) in enumerate(files):   # in image order: one pass forward over the disk
+                if progress and not k % 4096: progress(k, len(files))
+                n = 4 if size >= 4 else size
+                if mm is not None: head = mm[off:off + n]
+                else: f.seek(off); head = f.read(n)
+                if not any(len(head) == 4 and all(h & m == w & m for h, w, m in zip(head, want, mask)) for want, mask in FORMAT_HEADS[os.path.splitext(p)[1].lower()]):
+                    bad.append((p, size, head))
+        finally:
+            if mm is not None: mm.close()
     return bad
 
 

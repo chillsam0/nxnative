@@ -8,7 +8,7 @@
 # Filling from earlier builds: every imported library must record the current compiler identity and flags in its reflection. Legacy libraries without that identity are not imported.
 # A fresh compile of two shaders per stage also checks their bytes. Each folder is read once per compiler identity (filled.json remembers its number of libraries).
 # Not part of the chain version (dmsh_chain.py): the cache never changes an output, it only skips recompiling one. Change FORMAT when what it stores changes.
-import os, re, sys, json, shutil, ctypes, hashlib, threading, subprocess, collections
+import os, re, sys, json, shutil, ctypes, functools, hashlib, threading, subprocess, collections
 from typing import Any
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
 import romfs, shader_cache, shader_lib   # the libraries of an earlier build may be one file (shader_lib.py), read in place
@@ -30,6 +30,7 @@ def clone(src, dst):
     os.replace(tmp, dst)
 
 
+@functools.lru_cache(maxsize=8)
 def compiler_id(sdk):
     def run(*a): return subprocess.run(['xcrun', '-sdk', sdk, *a], capture_output=True, text=True).stdout
     tools = ''.join(run(t, '--version') for t in ('metal', 'metallib'))
@@ -98,8 +99,11 @@ class Cache:
         for lib, data in zip(libs, pieces):
             with open(whole, 'wb') as f: f.write(data)
             os.replace(whole, lib)
-        with self.store.batch():
-            for path, lib in zip(paths, libs): self.store.put_file(path, lib)
+        if hasattr(self.store, 'put_many'):
+            self.store.put_many(list(zip(paths, pieces)))
+        else:
+            with self.store.batch():
+                for path, lib in zip(paths, libs): self.store.put_file(path, lib)
         self.count((target, 'compiled'))
 
     def _check(self, target, d, stems, mac_dir):

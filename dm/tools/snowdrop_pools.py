@@ -94,7 +94,7 @@ def find(img, text_end):
     """(sites, why): the instruction offsets and registers of the one constructor in the text and a line for the log; (None, why) otherwise, with why starting '[RED] ' when the shape is there
     but something differs, or is there twice"""
     n = text_end // 4
-    W = struct.unpack_from(f'<{n}I', img)
+    W = memoryview(img)[:n * 4].cast('I')
     cands = []
     for pat in W5_64K:
         needle, at = struct.pack('<I', pat), -1

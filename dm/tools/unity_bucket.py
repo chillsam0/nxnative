@@ -8,7 +8,7 @@ the limit sizes only the reservation); Unity 2020.3 and later pass 1 (Fire Emble
 Unity 2021 and later pass the sizes in registers from the player's settings (boot.config, one block by default: Super Mario RPG, Monster Train 2, Silksong): no cut, a plain reason.
 It fails closed: the name with more than one reference, or a branch before the call, is a [RED] reason and no cut; no name or a small limit is a plain one.
 Usage on its own: unity_bucket.py <module>... (what it finds in each)"""
-import struct, sys, os
+import re, struct, sys, os
 
 NAME = b'ALLOC_BUCKET'
 CAP = 256 << 20   # the reservation an iPhone's alias region can spare for it
@@ -26,9 +26,15 @@ def find(img, text_end, ro_off, data_off):
     s = img.find(b'\0' + NAME + b'\0', ro_off, data_off) + 1
     if s <= 0: return None, 'no ALLOC_BUCKET'
     refs = []
-    for j in range(0, text_end, 4):
+    lo = s & 0xFFF
+    b1_hi = (lo & 0x3F) << 2
+    b2 = (lo >> 6) & 0x3F
+    pat = re.compile(rb'.[' + re.escape(bytes(range(b1_hi, b1_hi + 4))) + rb']' + re.escape(bytes([b2, 0x91])), re.DOTALL)
+    for m in pat.finditer(memoryview(img)[:text_end]):
+        j = m.start()
+        if j & 3: continue
         a = add_imm(word(j))
-        if not a or a[2] != (s & 0xFFF): continue
+        if not a or a[2] != lo: continue
         if any(is_adrp(word(i)) and word(i) & 31 == a[1] and adrp_page(word(i), i) == s & ~0xFFF for i in range(max(0, j - 20), j, 4)): refs.append((j, a[0]))
     if len(refs) != 1: return None, f'[RED] ALLOC_BUCKET: {len(refs)} references, not one'
     j, d = refs[0]

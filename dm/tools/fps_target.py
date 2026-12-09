@@ -79,21 +79,48 @@ def find(img, text_end, ro_off, data_off):
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     global_of = globals_of(img)
     readers, stores = {}, {}
-    for i in range(0, text_end, 4):
+    # Every reader requires movz wK, #0x4270, lsl #16 (0x52A84E00 | K -> bytes[1:4] == b'\x4e\xa8\x52') within [-32, +76) bytes of ldr sT.
+    sixty_needle = b'\x4e\xa8\x52'
+    reader_cands = set()
+    pos = img.find(sixty_needle, 1, text_end)
+    while pos >= 0:
+        if (pos & 3) == 1:
+            k = pos - 1
+            if (word(k) & 0xFFFFFFE0) == 0x52A84E00:
+                lo_i = max(0, k - 32)
+                hi_i = min(text_end, k + 76)
+                for i in range(lo_i, hi_i, 4):
+                    if (word(i) & 0xFFC00000) == 0xBD400000:
+                        reader_cands.add(i)
+        pos = img.find(sixty_needle, pos + 1, text_end)
+    for i in sorted(reader_cands):
         u = word(i)
-        if (u & 0xFFC00000) == 0xBD400000:   # ldr sT, [xB, #F]
-            t, b, f = u & 31, (u >> 5) & 31, ((u >> 10) & 0xFFF) * 4
-            conv = next((k for k in range(i + 4, min(text_end, i + 24), 4) if (word(k) & 0xFFFFFFE0) == 0x5E21D800 | t << 5), None)   # scvtf sC, sT
-            if conv is None: continue
-            c = word(conv) & 31
-            div = next((k for k in range(conv + 4, min(text_end, conv + 20), 4) if (word(k) & 0xFFE0FC00) == 0x1E201800 and (word(k) >> 16) & 31 == c), None)   # fdiv sD, sM, sC
-            if div is None: continue
-            m = (word(div) >> 5) & 31
-            fm = next((k for k in range(div - 4, max(0, div - 48), -4) if (word(k) & 0xFFFFFC1F) == 0x1E270000 | m), None)   # fmov sM, wK
-            if fm is None or not any((z := movz_w(word(k))) and z == ((word(fm) >> 5) & 31, SIXTY) for k in range(fm - 4, max(0, fm - 32), -4)): continue
-            g = global_of(i, b)
-            if g is not None and g >= data_off: readers.setdefault((g, f), []).append(i)
-        elif (u & 0xFFC00000) == 0xB9000000:   # str wK, [xB, #F]
+        t, b, f = u & 31, (u >> 5) & 31, ((u >> 10) & 0xFFF) * 4
+        conv = next((k for k in range(i + 4, min(text_end, i + 24), 4) if (word(k) & 0xFFFFFFE0) == 0x5E21D800 | t << 5), None)   # scvtf sC, sT
+        if conv is None: continue
+        c = word(conv) & 31
+        div = next((k for k in range(conv + 4, min(text_end, conv + 20), 4) if (word(k) & 0xFFE0FC00) == 0x1E201800 and (word(k) >> 16) & 31 == c), None)   # fdiv sD, sM, sC
+        if div is None: continue
+        m = (word(div) >> 5) & 31
+        fm = next((k for k in range(div - 4, max(0, div - 48), -4) if (word(k) & 0xFFFFFC1F) == 0x1E270000 | m), None)   # fmov sM, wK
+        if fm is None or not any((z := movz_w(word(k))) and z == ((word(fm) >> 5) & 31, SIXTY) for k in range(fm - 4, max(0, fm - 32), -4)): continue
+        g = global_of(i, b)
+        if g is not None and g >= data_off: readers.setdefault((g, f), []).append(i)
+    if readers:
+        # Only scan for str wK, [xB, #F] with preceding movz wK, #30 (0x528003C0|K) or #60 (0x52800780|K) when readers exist.
+        store_cands = set()
+        for needle, pat in ((b'\x03\x80\x52', 0x528003C0), (b'\x07\x80\x52', 0x52800780)):
+            pos = img.find(needle, 1, text_end)
+            while pos >= 0:
+                if (pos & 3) == 1:
+                    k = pos - 1
+                    if (word(k) & 0xFFFFFFE0) == pat:
+                        for i in range(k + 4, min(text_end, k + 32), 4):
+                            if (word(i) & 0xFFC00000) == 0xB9000000:
+                                store_cands.add(i)
+                pos = img.find(needle, pos + 1, text_end)
+        for i in sorted(store_cands):
+            u = word(i)
             k_, b, f = u & 31, (u >> 5) & 31, ((u >> 10) & 0xFFF) * 4
             val = next((z[1] for k in range(i - 4, max(0, i - 32), -4) if (z := movz_w(word(k))) and z[0] == k_), None)
             if val not in (30, 60): continue

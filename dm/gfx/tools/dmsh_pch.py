@@ -47,10 +47,14 @@ def spawn_run(args, *, input=None, capture_output=False, timeout=None, check=Fal
             raise ValueError('stdout and stderr arguments may not both be used with capture_output.')
         kwargs['stdout'] = subprocess.PIPE
         kwargs['stderr'] = subprocess.PIPE
-    if not kwargs.get('pass_fds'):
-        kwargs.setdefault('close_fds', False)
-    with _spawn_lock:
+    if os.name == 'nt':
+        # Windows uses PROC_THREAD_ATTRIBUTE_HANDLE_LIST with close_fds=True (no handle leaks, fully concurrent CreateProcessW)
         proc = subprocess.Popen(args, **kwargs)
+    else:
+        if not kwargs.get('pass_fds'):
+            kwargs.setdefault('close_fds', False)
+        with _spawn_lock:
+            proc = subprocess.Popen(args, **kwargs)
     with proc:
         try:
             stdout, stderr = proc.communicate(input, timeout=timeout)

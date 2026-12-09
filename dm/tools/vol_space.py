@@ -78,8 +78,30 @@ def _statfs(path):
     return None
 
 
+@functools.cache
+def _win_vol_type(root_key):
+    try:
+        k32 = ctypes.windll.kernel32
+        fs_buf = ctypes.create_unicode_buffer(64)
+        if k32.GetVolumeInformationW(root_key, None, 0, None, None, None, fs_buf, len(fs_buf)):
+            return fs_buf.value.lower().encode('ascii', 'ignore')
+    except (AttributeError, OSError):
+        pass
+    return b''
+
+
 def statfs_type(path):
-    """The file system type name of an existing path via Darwin's statfs64 (e.g. b'apfs', b'exfat', b'msdos'); b'' off macOS, on missing paths, or on error."""
+    """The file system type name of an existing path (e.g. b'apfs', b'ntfs', b'refs', b'exfat'); b'' when unknown or on error."""
+    if os.name == 'nt':
+        try:
+            k32 = ctypes.windll.kernel32
+            p = os.path.abspath(os.fspath(path))
+            vbuf = ctypes.create_unicode_buffer(max(260, len(p) + 16))
+            if k32.GetVolumePathNameW(p, vbuf, len(vbuf)):
+                return _win_vol_type(vbuf.value)
+        except (AttributeError, OSError):
+            pass
+        return b''
     fs = _statfs(path)
     return fs.f_fstypename if fs is not None else b''
 

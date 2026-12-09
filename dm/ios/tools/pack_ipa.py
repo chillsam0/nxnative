@@ -26,6 +26,7 @@ BIG = 256 << 20      # files above this are streamed by the writer; smaller ones
 WINDOW = 2 << 30     # input bytes in the pool at once
 QUEUE = 4096         # entries in the pool at once (folders of tiny files)
 CHUNK = 16 << 20
+PCHUNK = 4 << 20     # chunk size for parallel RFC 1951 raw DEFLATE streaming of >BIG files
 EXEC = set()   # --exec: archive paths that get mode 755 when packing on Windows (the app's executable)
 L32, L16 = 0xFFFFFFFF, 0xFFFF
 DIR_MODE = stat.S_IFDIR | 0o755   # a parent folder no source folder stands for (Payload/, msl/); its time is 1980-01-01, so it is the same in every pack
@@ -61,6 +62,11 @@ def entries(maps, skip, skip_suffix=()):
     return out
 
 
+def _deflate_chunk(buf, is_last):
+    c = zlib.compressobj(LEVEL, zlib.DEFLATED, -15)
+    return c.compress(buf) + c.flush(zlib.Z_FINISH if is_last else zlib.Z_SYNC_FLUSH)
+
+
 def load(path, deflate):   # in the pool: (method, CRC, the bytes to write, uncompressed length)
     with open(path, 'rb') as f: data = f.read()
     crc, usize = zlib.crc32(data), len(data)
@@ -85,8 +91,14 @@ def header(e, method, crc, csize, usize, z64=False):   # a local header: (its by
 
 
 def clone(old, dst):   # clone the checked inode, even if its path was replaced; AT_FDCWD is -2 on Darwin
+    if sys.platform != 'darwin': return False
     try: return ctypes.CDLL(None, use_errno=True).fclonefileat(old.fileno(), -2, os.fsencode(dst), 0) == 0
-    except (AttributeError, OSError): return False
+    except (AttributeError, OSError, TypeError): return False
+
+
+def _read_at(f, n, off):
+    if hasattr(os, 'pread'): return os.pread(f.fileno(), n, off)
+    f.seek(off); return f.read(n)
 
 
 def fs_type(root): return vol_space.statfs_type(root)   # unknown identity (b''): do not reuse
@@ -134,23 +146,58 @@ class Zip:
     def patch(self, at, b):
         self.f.seek(at); self.f.write(b); self.written += len(b)
 
-    def stream(self, e, deflate):   # a big file: the local header first, its CRC (and a deflated size) patched in afterwards
+    def stream(self, e, deflate, pool=None):   # a big file: the local header first, its CRC (and a deflated size) patched in afterwards
         usize = e.st.st_size; z64 = usize >= L32   # a deflate that is not smaller is redone stored, so the deflated size stays below usize
         h = self.local(e, 8 if deflate else 0, 0, 0 if deflate else usize, usize, z64)
-        crc, csize, read, c = 0, 0, 0, zlib.compressobj(LEVEL, zlib.DEFLATED, -15) if deflate else None
-        with open(e.path, 'rb') as f:
-            while b := f.read(CHUNK):
-                read += len(b); crc = zlib.crc32(b, crc)
-                if c: b = c.compress(b)
-                self.w(b); csize += len(b)
-            if c: b = c.flush(); self.w(b); csize += len(b)
-        if read != usize: sys.exit(f'[RED] pack_ipa: {e.path} changed size while it was packed')
-        if c and csize >= usize:   # not smaller: stored instead
-            self.f.seek(h[0]); self.f.truncate(); self.pos = h[0]; return self.stream(e, False)
+        crc, csize, read = 0, 0, 0
+        if deflate and pool is not None and usize > PCHUNK:
+            # Parallel RFC 1951 raw DEFLATE: independent 4 MiB chunks flushed with Z_SYNC_FLUSH + final Z_FINISH.
+            max_inflight = max(4, (os.cpu_count() or 4) * 2)
+            q, aborted = collections.deque(), False
+            with open(e.path, 'rb') as f:
+                cur = f.read(PCHUNK)
+                while cur:
+                    nxt = f.read(PCHUNK)
+                    read += len(cur); crc = zlib.crc32(cur, crc)
+                    q.append(pool.submit(_deflate_chunk, cur, not nxt))
+                    cur = nxt
+                    while len(q) >= max_inflight:
+                        zb = q.popleft().result()
+                        csize += len(zb)
+                        if csize >= usize:
+                            aborted = True; break
+                        self.w(zb)
+                    if aborted: break
+                if not aborted:
+                    while q:
+                        zb = q.popleft().result()
+                        csize += len(zb)
+                        if csize >= usize:
+                            aborted = True; break
+                        self.w(zb)
+                if aborted:
+                    for fut in q: fut.cancel()
+            if aborted:
+                self.f.seek(h[0]); self.f.truncate(); self.pos = h[0]; return self.stream(e, False, pool=pool)
+            if read != usize: sys.exit(f'[RED] pack_ipa: {e.path} changed size while it was packed')
+        else:
+            c = zlib.compressobj(LEVEL, zlib.DEFLATED, -15) if deflate else None
+            with open(e.path, 'rb') as f:
+                while b := f.read(CHUNK):
+                    read += len(b); crc = zlib.crc32(b, crc)
+                    if c:
+                        b = c.compress(b)
+                        if csize + len(b) >= usize:
+                            self.f.seek(h[0]); self.f.truncate(); self.pos = h[0]; return self.stream(e, False, pool=pool)
+                    self.w(b); csize += len(b)
+                if c: b = c.flush(); self.w(b); csize += len(b)
+            if read != usize: sys.exit(f'[RED] pack_ipa: {e.path} changed size while it was packed')
+            if c and csize >= usize:   # not smaller: stored instead
+                self.f.seek(h[0]); self.f.truncate(); self.pos = h[0]; return self.stream(e, False, pool=pool)
         self.patch(h[0] + 14, struct.pack('<I', crc) + (b'' if z64 else struct.pack('<II', csize, usize)))
         if z64: self.patch(h[0] + 30 + len(h[1]) + 4, struct.pack('<QQ', usize, csize))
         self.f.seek(self.pos)
-        self.central(e, h, 8 if c else 0, crc, csize, usize)
+        self.central(e, h, 8 if deflate else 0, crc, csize, usize)
 
     def reuse(self, e, info, h, old):   # copy already compressed bytes, after the checked local header
         method, crc, csize, usize = info.compress_type, info.CRC, info.compress_size, info.file_size
@@ -158,7 +205,7 @@ class Zip:
         left, at = csize, info.header_offset + 30 + nl + el
         h = self.local(e, method, crc, csize, usize, usize >= L32 or csize >= L32)
         while left:
-            b = os.pread(old.fileno(), min(CHUNK, left), at)
+            b = _read_at(old, min(CHUNK, left), at)
             if not b: sys.exit(f'[RED] pack_ipa: the old IPA ended while {e.name} was copied from it')
             self.w(b); left -= len(b); at += len(b)
         self.central(e, h, method, crc, csize, usize)
@@ -206,7 +253,7 @@ def match(e, row, info, old, idx, apfs):   # one header comparison for both the 
         if (info.compress_type, info.CRC, info.compress_size, info.file_size) != (method, crc, csize, usize): return None
     h = header(e, method, crc, csize, usize, usize >= L32 or csize >= L32)
     if info.header_offset < 0 or info.header_offset + len(h[0]) + csize > idx['ipa'][0]: return None
-    if os.pread(old.fileno(), len(h[0]) + len(data), info.header_offset) != h[0] + data: return None
+    if _read_at(old, len(h[0]) + len(data), info.header_offset) != h[0] + data: return None
     return h
 
 
@@ -270,8 +317,8 @@ def main():
     es = entries(maps, {s.strip('/') for s in a.skip}, tuple(a.skip_suffix))
     total = sum(e.st.st_size for e in es if e.st and stat.S_ISREG(e.st.st_mode))
     print(f'pack: {len(es)} entries, {total} bytes', flush=True)
-    apfs = {root: fs_type(root) == b'apfs' for root in {src for _, src in maps}}
-    disabled = '; '.join(f'reuse off for {arc}: not APFS' for arc, src in maps if not apfs[src])
+    apfs = {root: fs_type(root) in (b'apfs', b'ntfs', b'refs') for root in {src for _, src in maps}}
+    disabled = '; '.join(f'reuse off for {arc}: unsupported fs' for arc, src in maps if not apfs[src])
     flags = [not e.name.lower().endswith(store) if store else True for e in es]   # each file's deflate flag
     files = {e.name: fingerprint(e, f) for e, f in zip(es, flags) if e.st and stat.S_ISREG(e.st.st_mode)}
     part, tmp, ipart = a.out + '.partial', a.out + '.clone', a.out + '.idx.partial'
@@ -306,7 +353,7 @@ def main():
                 if h is not None: pend.append(('reuse', e, (info, h))); continue
                 if e.st.st_size > BIG:
                     while pend: inflight -= one()
-                    z.stream(e, deflate); continue
+                    z.stream(e, deflate, pool=pool); continue
                 while pend and (len(pend) >= QUEUE or inflight + e.st.st_size > WINDOW): inflight -= one()
                 pend.append(('load', e, pool.submit(load, e.path, deflate))); inflight += e.st.st_size
             while pend: inflight -= one()
