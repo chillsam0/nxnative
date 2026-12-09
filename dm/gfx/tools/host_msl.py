@@ -57,6 +57,7 @@ with tempfile.TemporaryDirectory() as td:
         compiled = [_compile_one(item) for item in sources]
     for name, text, lib, err in compiled:
         if err: sys.exit(err)
+        assert lib is not None
         out.append(f'static const char k_host_msl_src_{name}[] =\n{c_str(text)};')
         out.append(f'static const unsigned char k_host_msl_lib_{name}[] = {{' + ','.join(str(b) for b in lib or b'\0') + '};')
         ents.append(f'    {{"{name}", k_host_msl_src_{name}, k_host_msl_lib_{name}, {len(lib)}}},')
