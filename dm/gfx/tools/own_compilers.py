@@ -67,7 +67,7 @@ def check_tools():
     if bad: return bad
     metal = [x for x in own if x[0].startswith('metal_')]
     if metal and not allowed(): sys.exit(other_metal_message(metal))
-    if own: print('note: built with this machine\'s compilers, not the ones the shaders were tested with (dmsh_chain.lock): ' +
+    if own: print(f'note: built with this {"machine" if os.name == "nt" else "Mac"}\'s compilers, not the ones the shaders were tested with (dmsh_chain.lock): ' +
                   '; '.join(f'{k} {now} (tested: {want})' for k, want, now in own) + (f' ({ALLOW}=1)' if metal else ''), flush=True)
     return []
 
@@ -80,7 +80,7 @@ if __name__ == '__main__':
         _win_dir = os.path.normpath(os.path.join(HERE, '..', '..', '..', 'win'))
         if os.path.isfile(os.path.join(_win_dir, 'dmsh_win_pool.py')):
             if _win_dir not in sys.path: sys.path.insert(0, _win_dir)
-            import dmsh_win_pool
+            import dmsh_win_pool  # pyright: ignore[reportMissingImports]
             dmsh_win_pool.install()
     tool_lock.check_tools = check_tools   # dmsh_build.py imports the same module object and calls it through the module
     sys.argv = [os.path.join(HERE, 'dmsh_build.py'), *sys.argv[1:]]

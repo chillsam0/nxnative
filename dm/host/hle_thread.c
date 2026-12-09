@@ -139,6 +139,8 @@ static inline int g_cond_wait(pthread_cond_t *cv, const struct timespec *dl) {
 static struct { int type; void *obj; } g_h[MAX_H];
 static pthread_key_t g_keythr;
 static _Thread_local thr_t *t_cur_thr;
+// Fast _Thread_local lookup with TSD fallback for unit tests (t_preempt.c) that bind g_keythr directly
+static inline thr_t *cur_thr(void) { thr_t *t = t_cur_thr; return t ? t : pthread_getspecific(g_keythr); }
 static uint64_t g_next_id = 0x51;
 static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
 
@@ -152,7 +154,7 @@ static uint32_t h_new(int type, void *obj) {     // Caller holds G
     return h;
 }
 static void *h_peek(uint32_t h, int type) {      // Lookup only, no report
-    if (h == H_CUR_THREAD && type == O_THREAD) return t_cur_thr;
+    if (h == H_CUR_THREAD && type == O_THREAD) return cur_thr();
     unsigned i = h - 0x1000;
     if (i == 0 || i >= MAX_H || g_h[i].type != type) return NULL;
     return g_h[i].obj;
@@ -163,7 +165,7 @@ static void *h_get(uint32_t h, int type) {       // Reports if not found (a wron
     return o;
 }
 static thr_t *cur(void) {
-    thr_t *t = t_cur_thr;
+    thr_t *t = cur_thr();
     if (!t) die("thread SVC called from a non-guest thread");
     return t;
 }
@@ -171,7 +173,7 @@ static thr_t *cur(void) {
 // the caller's core runs until it blocks before the signalling thread continues.
 // See docs/reference/threads.md, "Same-core wake handoffs", for the movie lifetime failure this prevents.
 // svc_thread calls it after waking such a thread. Wait for guest blocking, not a host dispatch snapshot or a wall-clock deadline: neither establishes that the work has finished.
-void dm_thread_mark_host(void) { thr_t *t = t_cur_thr; if (t) t->host_owned = 1; }
+void dm_thread_mark_host(void) { thr_t *t = cur_thr(); if (t) t->host_owned = 1; }
 // Holding G. wake() clears wkind before the pthread resumes; it must already count as runnable in that window, even if Mach still reports WAITING / STOPPED.
 // Explicit host GPU work and contended native codec locks do not occupy a guest core. Ordinary host dispatch delays and HLE calls do, until a guest wait / sleep / exit or a service request (dm_thread_service_request) says otherwise.
 static int thr_runnable(const thr_t *t) {
@@ -224,7 +226,7 @@ void dm_thread_service_connect(void) {
 #define SERVICE_START_WAIT_NS 5000000
 #define SERVICE_ROUND_TRIP_NS 200000
 void dm_thread_service_request(void) {
-    thr_t *me = t_cur_thr;
+    thr_t *me = cur_thr();
     if (!me || !atomic_load_explicit(&me->nhand, memory_order_acquire)) return;
     g_lock();
     if (!atomic_load_explicit(&me->nhand, memory_order_relaxed)) { g_unlock(); return; }
@@ -334,7 +336,7 @@ static thr_t *pick(int kind, uint64_t a) {
 // t joins the waker's current handoff and those the waker is part of: Metroid Dread's main thread (priority 44) waits for its movie dispatcher (30),
 // and for the worker (30) the dispatcher wakes in turn, though the dispatcher's wake of an equal-priority thread is no handoff of its own
 static void note_runnable(thr_t *t) {
-    thr_t *self = t_cur_thr;
+    thr_t *self = cur_thr();
     if (!self || self == t || t->host_owned) { atomic_store_explicit(&t->nhand, 0, memory_order_release); return; }
     int nh = 0;
     t->hand[nh].by = self; t->hand[nh++].epoch = self->hand_epoch;
@@ -523,7 +525,7 @@ static void on_pause_sig(int sig, siginfo_t *si, void *uc_) {
 }
 // called by the gate on SVC entry / exit (gate_dispatch in hle.c)
 void thr_svc_enter(uint64_t *regs, uint64_t pc) {
-    thr_t *t = t_cur_thr; if (!t) return;
+    thr_t *t = cur_thr(); if (!t) return;
     t->svc_pc = pc; t->svc_x18 = (uint64_t)(uintptr_t)pthread_getspecific(g_key18);
     atomic_store_explicit(&t->svc_regs, regs, memory_order_relaxed);
     atomic_fetch_or(&t->svc_state, 1);
@@ -533,7 +535,7 @@ void thr_svc_enter(uint64_t *regs, uint64_t pc) {
     if (atomic_load_explicit(&t->pause_req, memory_order_seq_cst)) { g_lock(); if (t->pause_req && !t->paused) { t->paused = 1; pthread_cond_broadcast(&t->pcv); } g_unlock(); }
 }
 void thr_svc_leave(void) {
-    thr_t *t = t_cur_thr; if (!t) return;
+    thr_t *t = cur_thr(); if (!t) return;
     int in = 1; if (atomic_compare_exchange_strong(&t->svc_state, &in, 0)) { atomic_store_explicit(&t->svc_regs, NULL, memory_order_relaxed); return; }   // no pause requested: G is not needed (every other thread's SVC takes it)
     g_lock();
     while (t->pause_req) { t->paused = 1; pthread_cond_broadcast(&t->pcv); g_cond_wait(&t->pcv, NULL); }

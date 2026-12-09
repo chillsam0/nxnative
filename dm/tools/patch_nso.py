@@ -2021,7 +2021,11 @@ def _spin_state():
     return dec, _SPIN_TLS.md
 
 def spin_ins(a):
-    dec, cs = _spin_state()
+    fn = globals().get('_spin_state')
+    if fn is not None:
+        dec, cs = fn()
+    else:
+        dec, cs = globals()['spin_dec'], md
     if a not in dec: dec[a] = next(cs.disasm(bytes(IMG[a:a + 4]), a), None)
     return dec[a]
 
@@ -2031,7 +2035,14 @@ for _i in range(32):
     for _p in ('b', 'h', 's', 'd', 'q', 'v'): _SPIN_NORM_MAP[f'{_p}{_i}'] = f'v{_i}'
 
 def spin_norm(n):
-    return _SPIN_NORM_MAP.get(n, n)
+    m = globals().get('_SPIN_NORM_MAP')
+    if m is not None: return m.get(n, n)
+    if n in ('wzr', 'xzr'): return None
+    n = {'fp': 'x29', 'lr': 'x30', 'wsp': 'sp'}.get(n, n)
+    if not n: return n
+    if len(n) >= 2 and n[0] in 'wx' and n[1:].isdigit(): return 'x' + n[1:]
+    if len(n) >= 2 and n[0] in 'bhsdqv' and n[1:].isdigit(): return 'v' + n[1:]
+    return n
 def spin_rw(ins):
     """(registers read, registers written), w / x and the vector views merged. Capstone's own lists are not enough: it lists a compare's first operand as written and the flags
     as read by cbz / tbz, and leaves out the destination of adds (sdk+0x31033c in Paper Mario: The Thousand-Year Door, adds w9,w9,#8; b.ne: a counted loop). So every register
@@ -2168,9 +2179,11 @@ def spin_region(T, bes):
     A lock sequence at T is one node of a poll that it heads (its own branches back to T stay inside it); when there is no such poll, T is the head of the sequence's own retry
     loop (a lock's wait for its holder, ld(a)xr; cbnz <the load>), found as plain instructions as before the lock rules"""
     hi = max(bes)
-    if _hits_data_block(T, hi) or not spin_quick(T, hi): return None
+    hit_fn = globals().get('_hits_data_block')
+    if (hit_fn(T, hi) if hit_fn is not None else any(s < hi + 4 and T < e for s, e in DATA_BLOCKS)) or not spin_quick(T, hi): return None
     try:
         lk = spin_lock(T)
+        g = None
         for head in (True, False) if lk and lk[0] in ('acq', 'rel') else (True,):
             ban = set()
             saw_store = False
@@ -2180,14 +2193,16 @@ def spin_region(T, bes):
                 if not isinstance(g, set): break
                 ban |= g
             if not saw_store and not ban:
-                old = g
+                old = g if isinstance(g, dict) else None
             else:
                 old, _ = spin_region1(T, bes, set(), False, head)   # the region without stores, which the search took before: the wider one only when it covers its back-edges
+                if not isinstance(old, dict): old = None
             g = g if isinstance(g, dict) and (not old or old['valid'] <= g['valid']) else old
             if g: break
         return g
     finally:
-        dec = getattr(_SPIN_TLS, 'dec', None)
+        tls = globals().get('_SPIN_TLS')
+        dec = getattr(tls, 'dec', None) if tls is not None else globals().get('spin_dec')
         if dec is not None: dec.clear()
 def spin_region1(T, bes, ban, stores, head):
     hi = max(bes)

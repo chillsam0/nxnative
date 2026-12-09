@@ -92,7 +92,7 @@ def layout(ents, end):
 def write(ents, dst, copy):
     """ents (entries(): [name, source, is dir, a, b], breadth-first) → dst + '.part'; copy(source, out) writes one file's bytes to out and returns how many. Fills in each file's a and b"""
     part = dst + '.part'
-    with open(part, 'wb', buffering=8 << 20) as out:
+    with open(part, 'wb', buffering=1 << 20) as out:
         out.write(b'\0' * HEAD.size)
         off = HEAD.size
         for e in ents:

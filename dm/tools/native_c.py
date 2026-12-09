@@ -15,7 +15,7 @@ def _win_clang():
     try:
         win_dir = str(Path(__file__).resolve().parents[2] / 'win')
         if win_dir not in sys.path: sys.path.insert(0, win_dir)
-        import toolchain as tc
+        import toolchain as tc  # pyright: ignore[reportMissingImports]
         c = tc.llvm_tool('clang')
         if c: return str(c)
     except Exception:

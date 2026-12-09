@@ -227,14 +227,16 @@ def isfile(path):
     except OSError: return False
 
 
-def _posix(path):
+from typing import Any, TypeVar
+
+_P = TypeVar('_P', str, bytes)
+
+
+def _posix(path: _P) -> _P:
     if _os.name != 'nt': return path
     if isinstance(path, bytes): return path if path.startswith(b'\\\\?\\') else path.replace(b'\\', b'/')
     if isinstance(path, str): return path if path.startswith('\\\\?\\') else path.replace('\\', '/')
     return path
-
-
-def _posix_op(fn): return staticmethod(lambda *a, **kw: _posix(fn(*a, **kw)))
 
 
 class _Entry:   # an image entry as the scan that listed it found it: its type, size and inode come from that image's index, not from the path resolved again
@@ -265,6 +267,8 @@ def scandir(path):
 
 def walk(top, topdown=True, onerror=None, followlinks=False):
     if not _resolve(top):
+        if _os.name != 'nt':
+            yield from _os.walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks); return
         for dp, dirs, files in _os.walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks):
             yield _posix(dp), dirs, files
         return
@@ -318,13 +322,20 @@ class _PathOps:
     exists = staticmethod(exists); isdir = staticmethod(isdir); isfile = staticmethod(isfile)
     getsize = staticmethod(lambda path: stat(path).st_size)
     sep = '/'
-    join = _posix_op(_os.path.join)
-    relpath = _posix_op(_os.path.relpath)
-    normpath = _posix_op(_os.path.normpath)
-    abspath = _posix_op(_os.path.abspath)
-    dirname = _posix_op(_os.path.dirname)
-    realpath = _posix_op(_os.path.realpath)
-    commonpath = _posix_op(_os.path.commonpath)
+    @staticmethod
+    def join(*a: Any, **kw: Any) -> Any: return _posix(_os.path.join(*a, **kw))
+    @staticmethod
+    def relpath(*a: Any, **kw: Any) -> Any: return _posix(_os.path.relpath(*a, **kw))
+    @staticmethod
+    def normpath(*a: Any, **kw: Any) -> Any: return _posix(_os.path.normpath(*a, **kw))
+    @staticmethod
+    def abspath(*a: Any, **kw: Any) -> Any: return _posix(_os.path.abspath(*a, **kw))
+    @staticmethod
+    def dirname(*a: Any, **kw: Any) -> Any: return _posix(_os.path.dirname(*a, **kw))
+    @staticmethod
+    def realpath(*a: Any, **kw: Any) -> Any: return _posix(_os.path.realpath(*a, **kw))
+    @staticmethod
+    def commonpath(*a: Any, **kw: Any) -> Any: return _posix(_os.path.commonpath(*a, **kw))
     def __getattr__(self, name): return getattr(_os.path, name)
 class _OS:
     path = _PathOps()

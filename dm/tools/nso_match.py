@@ -238,22 +238,10 @@ class Image:
         self.match_patch(rule)
         return rule
 
-    def locate(self, size, fingerprints, cuts=None):
+    def locate(self, size, fingerprints):
         """The start of the one function of this size with one of these fingerprints; MatchError unless exactly one matches"""
-        # Safe byte prefilter: any 4-byte-aligned non-PC-relative, non-ADRP-lo cut word is hashed unmasked into _body(),
-        # so a function whose bytes differ at such a cut can never produce a matching fingerprint.
-        prefilters = []
-        if cuts:
-            for delta, old, _, _ in cuts:
-                ob = bytes.fromhex(old)
-                if delta % 4 == 0 and len(ob) == 4:
-                    w = struct.unpack('<I', ob)[0]
-                    if not _pc_relative(w) and (w & 0xffc00000) != 0x91000000 and (w & 0x3b000000) != 0x39000000:
-                        prefilters.append((delta, ob))
         matches = []
-        img = self.image
         for start in self.by_size.get(size, ()):
-            if prefilters and any(img[start + d:start + d + 4] != ob for d, ob in prefilters): continue
             try: digest = self.fingerprint(start)
             except MatchError: continue
             if digest in fingerprints: matches.append(start)
@@ -264,7 +252,7 @@ class Image:
         """The start of a rule's function, directly by fingerprint or through its unique called_by direct call."""
         caller = rule.get('called_by')
         if caller is None:
-            return self.locate(rule['size'], rule['fingerprints'], cuts=rule.get('cuts'))
+            return self.locate(rule['size'], rule['fingerprints'])
         site = self.locate(caller['size'], caller['fingerprints']) + caller['call']
         word, = struct.unpack_from('<I', self.image, site)
         if word & 0xfc000000 != 0x94000000:

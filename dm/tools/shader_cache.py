@@ -633,6 +633,7 @@ class Served:
             self.pipes, self.taken = [ctx.Pipe() for _ in range(n)], ctx.Value('i', 0)
 
     def connect_info(self):
+        assert self._listener is not None, 'Served.connect_info() requires a TCP listener'
         return (self._listener.address, self._authkey, self.store.v2, self.store.resets)
 
     def _accept_loop(self):

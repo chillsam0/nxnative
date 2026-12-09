@@ -233,7 +233,7 @@ def _is_shareable_item(f, incs, shared_exclude_dirs):
         if f_res == ex_res or ex_res in f_res.parents:
             return False
         for inc in incs:
-            inc_res = inc if isinstance(inc, Path) and inc.is_absolute() else Path(inc).resolve()
+            inc_res = Path(inc).resolve()
             if inc_res == ex_res or ex_res in inc_res.parents:
                 return False
     return True

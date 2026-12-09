@@ -412,12 +412,30 @@ static int find_ach_locked(const char *id) {
 
 // ---------- catalog loader (TSV) ----------
 
-static int load_tsv_locked(const char *path) {
-    FILE *fp = fopen(path, "r");
-    if (!fp) return 0;
-    char line[1024];
+static char *read_small_file(const char *path, size_t max_bytes) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz <= 0 || (size_t)sz > max_bytes) { fclose(fp); return NULL; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t got = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    buf[got] = 0;
+    return buf;
+}
+
+static int parse_tsv_locked(char *buf, const char *path) {
+    if (!buf) return 0;
     int added = 0;
-    while (fgets(line, sizeof line, fp)) {
+    char *cur = buf;
+    while (cur && *cur) {
+        char *nl = strchr(cur, '\n');
+        if (nl) *nl = 0;
+        char *line = cur;
+        cur = nl ? nl + 1 : NULL;
         size_t len = strlen(line);
         while (len && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = 0;
         if (!len || line[0] == '#') continue;
@@ -452,7 +470,6 @@ static int load_tsv_locked(const char *path) {
         parse_trigger(e, nc >= 6 ? cols[5] : NULL);
         added++;
     }
-    fclose(fp);
     if (added) LOG("achievements: loaded %d entries from %s", added, path);
     return added;
 }
@@ -532,27 +549,16 @@ static void humanize_id(const char *id, char *out, size_t cap) {
     out[k] = 0;
 }
 
-static void load_state_locked(void) {
-    if (!g_state_path[0]) return;
-    FILE *fp = fopen(g_state_path, "r");
-    if (!fp) return;
-    fseek(fp, 0, SEEK_END);
-    long sz = ftell(fp);
-    if (sz <= 0 || sz > 256 * 1024) { fclose(fp); return; }
-    fseek(fp, 0, SEEK_SET);
-    char *buf = malloc((size_t)sz + 1);
-    if (!buf) { fclose(fp); return; }
-    size_t got = fread(buf, 1, (size_t)sz, fp);
-    fclose(fp);
-    buf[got] = 0;
+static void parse_state_locked(char *buf) {
+    if (!buf) return;
 
     // Minimal parser for "unlocked": { "id": timestamp, ... }
     char *u = strstr(buf, "\"unlocked\"");
-    if (!u) { free(buf); return; }
+    if (!u) return;
     char *brace = strchr(u, '{');
-    if (!brace) { free(buf); return; }
+    if (!brace) return;
     char *end_brace = strchr(brace + 1, '}');
-    if (!end_brace) { free(buf); return; }
+    if (!end_brace) return;
     char *p = brace + 1;
     int restored = 0;
     while (p < end_brace && *p) {
@@ -591,7 +597,6 @@ static void load_state_locked(void) {
             restored++;
         }
     }
-    free(buf);
     if (restored) LOG("achievements: restored %d unlocked from %s", restored, g_state_path);
 }
 
@@ -862,20 +867,28 @@ void dm_ach_init(const char *dm_dir) {
     snprintf(g_state_path, sizeof g_state_path, "%s/%s.json", g_ach_dir, g_title_id);
     snprintf(g_user_icons_dir, sizeof g_user_icons_dir, "%s/icons", g_ach_dir);
 
-    // Load bundled catalog first, then user overrides/additions
-    char path[1024];
+    // Compute paths, then read files outside g_ach_lock to avoid blocking I/O in a critical section
+    char p_bundled[1024] = {0}, p_user_tid[1024] = {0}, p_user_def[1024] = {0}, p_state[1024] = {0};
     if (dm_dir && *dm_dir) {
         snprintf(g_icons_dir, sizeof g_icons_dir, "%s/achievements_icons", dm_dir);
-        snprintf(path, sizeof path, "%s/achievements.tsv", dm_dir);
-        load_tsv_locked(path);
+        snprintf(p_bundled, sizeof p_bundled, "%s/achievements.tsv", dm_dir);
     }
-    snprintf(path, sizeof path, "%s/%s.tsv", g_ach_dir, g_title_id);
-    load_tsv_locked(path);
-    snprintf(path, sizeof path, "%s/achievements.tsv", g_ach_dir);
-    load_tsv_locked(path);
+    snprintf(p_user_tid, sizeof p_user_tid, "%s/%s.tsv", g_ach_dir, g_title_id);
+    snprintf(p_user_def, sizeof p_user_def, "%s/achievements.tsv", g_ach_dir);
+    strlcpy(p_state, g_state_path, sizeof p_state);
+    pthread_mutex_unlock(&g_ach_lock);
 
-    // Restore previously unlocked achievements
-    load_state_locked();
+    char *b_bundled  = p_bundled[0] ? read_small_file(p_bundled, 512 * 1024) : NULL;
+    char *b_user_tid = read_small_file(p_user_tid, 512 * 1024);
+    char *b_user_def = read_small_file(p_user_def, 512 * 1024);
+    char *b_state    = p_state[0] ? read_small_file(p_state, 256 * 1024) : NULL;
+
+    pthread_mutex_lock(&g_ach_lock);
+    // Load bundled catalog first, then user overrides/additions, then persisted unlock state
+    parse_tsv_locked(b_bundled, p_bundled);
+    parse_tsv_locked(b_user_tid, p_user_tid);
+    parse_tsv_locked(b_user_def, p_user_def);
+    parse_state_locked(b_state);
 
     // Register observation gate callback if any module contains OBS_ACHIEVEMENT
     if (gate_obs_present(OBS_ACHIEVEMENT)) {
@@ -885,11 +898,13 @@ void dm_ach_init(const char *dm_dir) {
         LOG("achievements: ready (%d entries, mem=%d, save=%d)", g_nach, g_has_mem, g_has_save);
     }
 
+    int has_save = g_has_save;
     pthread_mutex_unlock(&g_ach_lock);
+    free(b_bundled); free(b_user_tid); free(b_user_def); free(b_state);
 
     // If save: triggers exist and a committed save is already on disk, sync them immediately
     const char *save = getenv("DM_SAVE");
-    if (g_has_save && save && *save) dm_ach_save_committed(save);
+    if (has_save && save && *save) dm_ach_save_committed(save);
 }
 
 int dm_ach_count(void) {

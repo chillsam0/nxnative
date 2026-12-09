@@ -987,6 +987,7 @@ static int dshare_find_pos(uint64_t lo, uint64_t hi) {   // lower_bound in sorte
     return l;
 }
 static void dshare_rebuild_prefix(void) {
+    if (!g_dshare || g_ndshare <= 0) { g_dshare_dirty = 0; return; }
     uint64_t mx = 0;
     for (int i = 0; i < g_ndshare; i++) {
         if (g_dshare[i].hi > mx) mx = g_dshare[i].hi;
@@ -1025,7 +1026,7 @@ void dm_device_share(const void *p, uint64_t size, int share) {
 static int device_shared(uint64_t addr, uint64_t size, const char *what) {
     uint64_t lo = 0, hi = 0, end = addr + size;
     pthread_mutex_lock(&g_dshare_mu);
-    if (g_ndshare) {
+    if (g_ndshare > 0 && g_dshare) {
         if (g_dshare_dirty) dshare_rebuild_prefix();
         if (end > g_dshare[0].lo && addr < g_dshare[g_ndshare - 1].max_hi) {
             // Binary search for the first entry with lo >= end; every candidate has index < r

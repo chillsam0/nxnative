@@ -180,8 +180,12 @@ _CONSTANTS_CACHE = {}
 def constants(path):
     """{entry name: the names of the function constants it declares, a tuple, empty for none} of a .metallib, from its header: the function list (NAME tags) and each function's public
     metadata (a CNST tag lists its constants). Raises ValueError on a file it cannot read"""
-    ck = str(path)
-    if ck in _CONSTANTS_CACHE: return _CONSTANTS_CACHE[ck]
+    try:
+        st = romfs.stat(path)
+        ck = (str(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        ck = None
+    if ck is not None and ck in _CONSTANTS_CACHE: return _CONSTANTS_CACHE[ck]
     with romfs.open(path, 'rb') as f: b = f.read(1 << 20)
     if b[:4] != b'MTLB' or len(b) < 0x58: raise ValueError(f'{path}: not a Metal library')
     fo, _, po, ps = struct.unpack_from('<QQQQ', b, 0x18)
@@ -202,7 +206,7 @@ def constants(path):
         if p != po + ps: raise ValueError(f'{path}: public metadata does not match the function list')
     except (struct.error, KeyError, UnicodeDecodeError) as e: raise ValueError(f'{path}: unreadable function list ({e})') from e
     res = dict(zip(names, consts))
-    _CONSTANTS_CACHE[ck] = res
+    if ck is not None: _CONSTANTS_CACHE[ck] = res
     return res
 
 

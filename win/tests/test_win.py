@@ -68,7 +68,10 @@ class Shim(unittest.TestCase):
             'try: subprocess.run(["C:/r/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate", "--source-sha"], capture_output=True)\nexcept OSError: pass\n'
             'try: subprocess.run(["bash", "C:/r/dm/ios/tools/build_ipa.sh", "out.ipa"], capture_output=True)\nexcept OSError: pass\n'
         )
-        self.assertIn("dmsh_xlate.exe', '--source-sha']", r.stderr)
+        # Uses native win/build/tools/dmsh_xlate/dmsh_xlate.exe when built, else falls back to dotnet dmsh_xlate.dll
+        has_exe = "dmsh_xlate.exe', '--source-sha']" in r.stderr
+        has_dll = "dmsh_xlate.dll', '--source-sha']" in r.stderr
+        self.assertTrue(has_exe or has_dll, r.stderr)
         self.assertIn("build_app.py', 'out.ipa']", r.stderr)
 
 
