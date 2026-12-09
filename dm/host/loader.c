@@ -1093,14 +1093,24 @@ typedef struct { char name[32]; uint64_t off[3][2]; } nro_ent;
 // DM_EMBED_TAG (main.m, an app holding several programs of one game): the running program's sections are tagged (gen_embed.py --tag: __dm<tag><name>x0, …, __dm<tag>_nro_x0)
 static const char *embed_tag(void) { const char *t = getenv("DM_EMBED_TAG"); return t ? t : ""; }
 static int nro_pieces(const char *name, const uint8_t **x0, unsigned long *z0, const uint8_t **w, unsigned long *zw, const uint8_t **x1, unsigned long *z1) {
-    unsigned long zt, s0, sw, s1;
-    char st[17], s0n[17], swn[17], s1n[17]; const char *g = embed_tag();
-    snprintf(st, sizeof st, "__dm%s_nro_tab", g); snprintf(s0n, sizeof s0n, "__dm%s_nro_x0", g); snprintf(swn, sizeof swn, "__DM%s_NRO_W", g); snprintf(s1n, sizeof s1n, "__dm%s_nro_x1", g);
-    const nro_ent *t = (const nro_ent *)getsectiondata(IMAGE_MH, "__DATA", st, &zt);
-    const uint8_t *b0 = getsectiondata(IMAGE_MH, "__TEXT", s0n, &s0), *bw = getsectiondata(IMAGE_MH, swn, "__img", &sw), *b1 = getsectiondata(IMAGE_MH, "__TEXT", s1n, &s1);
-    if (!t || !b0 || !bw || !b1) return 0;
-    for (unsigned long i = 0; i < zt / sizeof *t; i++) if (!strncmp(t[i].name, name, sizeof t[i].name)) {
-        *x0 = b0 + t[i].off[0][0]; *z0 = t[i].off[0][1]; *w = bw + t[i].off[1][0]; *zw = t[i].off[1][1]; *x1 = b1 + t[i].off[2][0]; *z1 = t[i].off[2][1];
+    // Cache Mach-O section lookups per (game_image, embed_tag) so preloading 100-1400+ NROs does 4 getsectiondata walks instead of 5,700+
+    static const struct mach_header_64 *c_mh; static char c_tag[16]; static int c_ready;
+    static const nro_ent *c_t; static unsigned long c_nt; static const uint8_t *c_b0, *c_bw, *c_b1;
+    const char *g = embed_tag();
+    if (!c_ready || c_mh != IMAGE_MH || strcmp(c_tag, g)) {
+        unsigned long zt = 0, s0 = 0, sw = 0, s1 = 0;
+        char st[17], s0n[17], swn[17], s1n[17];
+        snprintf(st, sizeof st, "__dm%s_nro_tab", g); snprintf(s0n, sizeof s0n, "__dm%s_nro_x0", g); snprintf(swn, sizeof swn, "__DM%s_NRO_W", g); snprintf(s1n, sizeof s1n, "__dm%s_nro_x1", g);
+        c_t = (const nro_ent *)getsectiondata(IMAGE_MH, "__DATA", st, &zt);
+        c_b0 = getsectiondata(IMAGE_MH, "__TEXT", s0n, &s0);
+        c_bw = getsectiondata(IMAGE_MH, swn, "__img", &sw);
+        c_b1 = getsectiondata(IMAGE_MH, "__TEXT", s1n, &s1);
+        c_nt = c_t ? zt / sizeof *c_t : 0;
+        c_mh = IMAGE_MH; strlcpy(c_tag, g, sizeof c_tag); c_ready = 1;
+    }
+    if (!c_t || !c_b0 || !c_bw || !c_b1) return 0;
+    for (unsigned long i = 0; i < c_nt; i++) if (!strncmp(c_t[i].name, name, sizeof c_t[i].name)) {
+        *x0 = c_b0 + c_t[i].off[0][0]; *z0 = c_t[i].off[0][1]; *w = c_bw + c_t[i].off[1][0]; *zw = c_t[i].off[1][1]; *x1 = c_b1 + c_t[i].off[2][0]; *z1 = c_t[i].off[2][1];
         return 1;
     }
     return 0;

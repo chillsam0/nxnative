@@ -20,15 +20,30 @@ static const gob_segments g_segments[2] = {
     {{0, 64, 256, 320}, {0, 16, 32, 48, 128, 144, 160, 176}},
 };
 
-// Copy one row using constant-sized operations, leaving a short segment only at a clipped edge.
+// Copy one row using constant-sized operations, unrolled by 4 chunks (one 64-byte GOB row per step with pointer increment instead of per-chunk multiplies).
 static inline void move_bl_row(uint8_t *bl, uint8_t *lin, uint32_t bytes, uint64_t block, const uint16_t x[4], int to_linear) {
-    uint32_t nfull = bytes >> 4, tail = bytes & 15;
+    uint32_t ngob = bytes >> 6, rem = bytes & 63;
+    uint16_t x0 = x[0], x1 = x[1], x2 = x[2], x3 = x[3];
     if (to_linear) {
-        for (uint32_t j = 0; j < nfull; j++) memcpy(lin + (j << 4), bl + (j >> 2) * block + x[j & 3], 16);
-        if (tail) memcpy(lin + (nfull << 4), bl + (nfull >> 2) * block + x[nfull & 3], tail);
+        for (uint32_t g = 0; g < ngob; g++, bl += block, lin += 64) {
+            memcpy(lin,      bl + x0, 16);
+            memcpy(lin + 16, bl + x1, 16);
+            memcpy(lin + 32, bl + x2, 16);
+            memcpy(lin + 48, bl + x3, 16);
+        }
+        uint32_t j = 0;
+        for (; rem >= 16; rem -= 16, j++, lin += 16) memcpy(lin, bl + x[j], 16);
+        if (rem) memcpy(lin, bl + x[j], rem);
     } else {
-        for (uint32_t j = 0; j < nfull; j++) memcpy(bl + (j >> 2) * block + x[j & 3], lin + (j << 4), 16);
-        if (tail) memcpy(bl + (nfull >> 2) * block + x[nfull & 3], lin + (nfull << 4), tail);
+        for (uint32_t g = 0; g < ngob; g++, bl += block, lin += 64) {
+            memcpy(bl + x0, lin,      16);
+            memcpy(bl + x1, lin + 16, 16);
+            memcpy(bl + x2, lin + 32, 16);
+            memcpy(bl + x3, lin + 48, 16);
+        }
+        uint32_t j = 0;
+        for (; rem >= 16; rem -= 16, j++, lin += 16) memcpy(bl + x[j], lin, 16);
+        if (rem) memcpy(bl + x[j], lin, rem);
     }
 }
 
@@ -46,27 +61,33 @@ uint64_t nvn_bl_offset(uint32_t x, uint32_t y, uint32_t z, uint32_t row_bytes, u
 static uint32_t mip(uint32_t s, unsigned l) { s >>= l; return s ? s : 1; }
 
 // Geometry of this level: width-in-blocks byte count, block row count, slice count, and where this level and layer starts in storage; returns -1 for unsupported textures
-int nvn_deswizzle_geom(const nvn_texdesc *d, unsigned level, unsigned layer,
-                       uint32_t *row_bytes, uint32_t *rows, uint32_t *slices, uint64_t *base, unsigned *th, unsigned *td, uint32_t *bpb) {
+static int deswizzle_geom_ex(const nvn_texdesc *d, unsigned level, unsigned layer,
+                             uint32_t *row_bytes, uint32_t *rows, uint32_t *slices, uint64_t *base, unsigned *th, unsigned *td, uint32_t *bpb, uint32_t *gobs_out) {
     if (d->target == 5 || d->target == 6 || d->target == 10 || (d->flags & 0x50) || d->samples > 1) return -1;   // MS / BUFFER / LINEAR / LINEAR_RENDER_TARGET
     int bw, bh; *bpb = (uint32_t)nvn_fmt_bpb(d->format, &bw, &bh);
     if (!*bpb || level >= (d->levels ? d->levels : 1)) return -1;
-    nvn_texlayout L; nvn_tex_layout(d, &L);
+    nvn_texlayout L; uint64_t loff = 0; uint32_t g = 0;
+    nvn_tex_level_info(d, level, &L, &loff, gobs_out ? &g : NULL, th, td);
     if (layer >= L.layers) return -1;
     int one_d = d->target == 0 || d->target == 3;
     uint32_t w = mip(d->width, level), h = one_d ? 1 : mip(d->height, level);
     *slices = d->target == 2 ? mip(d->depth ? d->depth : 1, level) : 1;
     *row_bytes = (w + bw - 1) / bw * *bpb; *rows = (h + bh - 1) / bh;
-    *base = (uint64_t)layer * L.layer_size + nvn_tex_level_offset(d, level);
-    nvn_tex_level_tiles(d, level, th, td);
+    *base = (uint64_t)layer * L.layer_size + loff;
+    if (gobs_out) *gobs_out = g;
     return 0;
 }
 
+int nvn_deswizzle_geom(const nvn_texdesc *d, unsigned level, unsigned layer,
+                       uint32_t *row_bytes, uint32_t *rows, uint32_t *slices, uint64_t *base, unsigned *th, unsigned *td, uint32_t *bpb) {
+    return deswizzle_geom_ex(d, level, layer, row_bytes, rows, slices, base, th, td, bpb, NULL);
+}
+
 static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *bl, uint64_t bl_at, uint8_t *lin, size_t pitch, int to_linear) {   // bl: the storage from byte bl_at on
-    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
-    if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
+    uint32_t row_bytes, rows, slices, bpb, gobs = 0; uint64_t base; unsigned th, td;
+    if (deswizzle_geom_ex(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb, &gobs)) return -1;
     if (pitch < row_bytes || base < bl_at) return -1;
-    bl += base - bl_at; uint32_t lb = nvn_tex_level_gobs(d, level) * 64;   // the row as laid out (padded in the tiled levels of a sparse texture or a packaged layout with width alignment)
+    bl += base - bl_at; uint32_t lb = gobs * 64;   // the row as laid out (padded in the tiled levels of a sparse texture or a packaged layout with width alignment)
     if (lb < row_bytes) lb = row_bytes;
     // Slice and row offsets are shared by every segment in the row.
     const gob_segments *gob = &g_segments[nvn_gob_order(d) != 0];

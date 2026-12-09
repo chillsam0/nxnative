@@ -973,29 +973,69 @@ static int map_source_busy(uint64_t addr, uint64_t size) {
 // fresh pages under them) while the pool's zero-copy Metal buffer still held the old ones: the CPU then wrote one copy and the GPU read the other. PR #1616 found that on Monster Jam Steel Titans 2,
 // whose light-grid compute shaders read stale counts from the pool and hung the GPU. hle_nvn.c registers each pool's storage at nvnMemoryPoolInitialize and removes it at nvnMemoryPoolFinalize;
 // a range registered twice (two pools over the same storage) stays shared until both are gone
-typedef struct { uint64_t lo, hi; uint32_t n; } dshare_t;
+typedef struct { uint64_t lo, hi, max_hi; uint32_t n; } dshare_t;
 static dshare_t *g_dshare; static int g_ndshare, g_cdshare;
+static int g_dshare_dirty;
 static pthread_mutex_t g_dshare_mu = PTHREAD_MUTEX_INITIALIZER;   // a leaf: taken under g_map_lock by the checks, alone by dm_device_share
+static int dshare_find_pos(uint64_t lo, uint64_t hi) {   // lower_bound in sorted g_dshare by (lo, hi)
+    int l = 0, r = g_ndshare;
+    while (l < r) {
+        int m = (l + r) >> 1;
+        if (g_dshare[m].lo < lo || (g_dshare[m].lo == lo && g_dshare[m].hi < hi)) l = m + 1;
+        else r = m;
+    }
+    return l;
+}
+static void dshare_rebuild_prefix(void) {
+    uint64_t mx = 0;
+    for (int i = 0; i < g_ndshare; i++) {
+        if (g_dshare[i].hi > mx) mx = g_dshare[i].hi;
+        g_dshare[i].max_hi = mx;
+    }
+    g_dshare_dirty = 0;
+}
 void dm_device_share(const void *p, uint64_t size, int share) {
     uint64_t lo = (uintptr_t)p, hi = lo + size;
     if (!size || hi < lo) return;
     pthread_mutex_lock(&g_dshare_mu);
-    int i = 0; while (i < g_ndshare && (g_dshare[i].lo != lo || g_dshare[i].hi != hi)) i++;
+    int i = dshare_find_pos(lo, hi);
+    int hit = i < g_ndshare && g_dshare[i].lo == lo && g_dshare[i].hi == hi;
     if (share) {
-        if (i == g_ndshare) {
+        if (!hit) {
             if (g_ndshare == g_cdshare) { g_cdshare = g_cdshare ? 2 * g_cdshare : 64; if (!(g_dshare = realloc(g_dshare, (size_t)g_cdshare * sizeof *g_dshare))) die("device-shared range table"); } // NOLINT(bugprone-suspicious-realloc-usage): die aborts on allocation failure
-            g_dshare[g_ndshare++] = (dshare_t){lo, hi, 0};
+            if (i < g_ndshare) memmove(&g_dshare[i + 1], &g_dshare[i], (size_t)(g_ndshare - i) * sizeof *g_dshare);
+            g_dshare[i] = (dshare_t){lo, hi, hi, 1};
+            g_ndshare++;
+            g_dshare_dirty = 1;
+        } else {
+            g_dshare[i].n++;
         }
-        g_dshare[i].n++;
-    } else if (i < g_ndshare) { if (!--g_dshare[i].n) g_dshare[i] = g_dshare[--g_ndshare]; }
-    else { static int nred; if (nred++ < 8) LOG("[RED] device-shared memory %#llx+%#llx removed but never registered", (unsigned long long)lo, (unsigned long long)size); }
+    } else if (hit) {
+        if (!--g_dshare[i].n) {
+            g_ndshare--;
+            if (i < g_ndshare) memmove(&g_dshare[i], &g_dshare[i + 1], (size_t)(g_ndshare - i) * sizeof *g_dshare);
+            g_dshare_dirty = 1;
+        }
+    } else {
+        static int nred; if (nred++ < 8) LOG("[RED] device-shared memory %#llx+%#llx removed but never registered", (unsigned long long)lo, (unsigned long long)size);
+    }
     pthread_mutex_unlock(&g_dshare_mu);
 }
 // Whether [addr, addr + size) holds a device-shared page; says which (and what refused it) the first few times
 static int device_shared(uint64_t addr, uint64_t size, const char *what) {
-    uint64_t lo = 0, hi = 0;
+    uint64_t lo = 0, hi = 0, end = addr + size;
     pthread_mutex_lock(&g_dshare_mu);
-    for (int i = 0; i < g_ndshare && !hi; i++) if (addr < g_dshare[i].hi && g_dshare[i].lo < addr + size) { lo = g_dshare[i].lo; hi = g_dshare[i].hi; }
+    if (g_ndshare) {
+        if (g_dshare_dirty) dshare_rebuild_prefix();
+        if (end > g_dshare[0].lo && addr < g_dshare[g_ndshare - 1].max_hi) {
+            // Binary search for the first entry with lo >= end; every candidate has index < r
+            int l = 0, r = g_ndshare;
+            while (l < r) { int m = (l + r) >> 1; if (g_dshare[m].lo < end) l = m + 1; else r = m; }
+            for (int i = r - 1; i >= 0 && g_dshare[i].max_hi > addr; i--) {
+                if (addr < g_dshare[i].hi) { lo = g_dshare[i].lo; hi = g_dshare[i].hi; break; }
+            }
+        }
+    }
     pthread_mutex_unlock(&g_dshare_mu);
     static _Atomic int nlog;
     if (hi && atomic_fetch_add(&nlog, 1) < 8) LOG("[mem] %s %#llx+%#llx refused: it holds device-shared memory (an NVN memory pool's storage %#llx..%#llx), ResultInvalidCurrentMemory as on Horizon",

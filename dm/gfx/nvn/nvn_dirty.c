@@ -55,10 +55,15 @@ static _Atomic uint64_t g_range_epoch;
 static _Atomic uint64_t g_mp_calls, g_mp_pages, g_mp_ticks;   // This module's mprotect: call count, pages covered, time spent (mach timebase, safe in the page-fault path too)
 static _Atomic uint64_t g_mp_begun, g_mp_done;   // this module's protection changes begun and finished: on_fault tells from them whether its scan saw the protection as it is
 static _Atomic uint64_t g_prot_begun, g_prot_done;   // read-only protection operations begun and finished: on_fault / prep_write rescan if one ran while they released a shared page
+// Monotonically widened address bounding box of all registered pools (published before r->live = 1) for O(1) rejection of non-pool addresses in prep_write/on_fault
+static _Atomic uintptr_t g_min_base = UINTPTR_MAX, g_max_end = 0;
+static int g_free_hint;   // lowest potentially-free slot (g_slot_mu held)
 static void mp(uintptr_t a, size_t len, int prot) {
     atomic_fetch_add(&g_mp_begun, 1);
     uint64_t t = mach_absolute_time(); mprotect((void *)a, len, prot); atomic_fetch_add(&g_mp_done, 1);
-    atomic_fetch_add(&g_mp_ticks, mach_absolute_time() - t); atomic_fetch_add(&g_mp_calls, 1); atomic_fetch_add(&g_mp_pages, len >> g_shift);
+    atomic_fetch_add_explicit(&g_mp_ticks, mach_absolute_time() - t, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_mp_calls, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_mp_pages, len >> g_shift, memory_order_relaxed);
 }
 
 static mach_timebase_info_data_t g_tb;   // obtained when the host loads (dirty_init; the fault path only multiplies and divides)
@@ -268,7 +273,8 @@ static int release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t 
 }
 static void prep_write(void *addr, size_t len) {
     uintptr_t a = (uintptr_t)addr, e = a + len; int in = 0;
-    if (!len) return;
+    if (!len || !atomic_load_explicit(&g_live, memory_order_acquire)) return;
+    if (e <= atomic_load_explicit(&g_min_base, memory_order_acquire) || a >= atomic_load_explicit(&g_max_end, memory_order_acquire)) return;
     for (int tries = 0; tries < 1000; tries++) {
         uint64_t pdone = atomic_load(&g_prot_done);
         int n = atomic_load(&g_nr), released = 0;
@@ -301,14 +307,16 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     pthread_mutex_lock(&g_slot_mu);
     int n = atomic_load(&g_nr);
     int slot = -1;
-    for (int i = 0; i < n; i++) if (!live_at(i)) { slot = i; break; }
-    if (slot < 0) {
+    for (int i = g_free_hint; i < n; i++) if (!live_at(i)) { slot = i; break; }
+    if (slot >= 0) g_free_hint = slot + 1;
+    else {
         if (n >= MAX_RANGE) {
             int expected = 0;
             if (atomic_compare_exchange_strong(&g_overflow_logged, &expected, 1)) LOG("[RED] dirty-page tracking ranges are full (%d), pool %p not tracked", MAX_RANGE, mem);
             pthread_mutex_unlock(&g_slot_mu); return;
         }
         slot = n;
+        g_free_hint = n + 1;
         if (!atomic_load_explicit(&g_blk[n >> BLK_SHIFT], memory_order_acquire)) {   // published before g_nr counts the slot (the scans read g_nr first)
             range_t *b = calloc(BLK, sizeof *b); if (!b) die("dirty-page tracking range table allocation failed (block %d)", n >> BLK_SHIFT);
             atomic_store_explicit(&g_blk[n >> BLK_SHIFT], b, memory_order_release);
@@ -342,6 +350,8 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     }
     r->shared_n = shared;
     if (slot == n) atomic_store(&g_nr, n + 1);
+    { uintptr_t mn = atomic_load_explicit(&g_min_base, memory_order_relaxed); if (base < mn) atomic_store_explicit(&g_min_base, base, memory_order_release); }
+    { uintptr_t mx = atomic_load_explicit(&g_max_end, memory_order_relaxed); if (end > mx) atomic_store_explicit(&g_max_end, end, memory_order_release); }
     atomic_store_explicit(&r->live, 1, memory_order_release);
     atomic_fetch_add(&g_range_epoch, 1);
     pthread_mutex_unlock(&g_slot_mu);
@@ -349,8 +359,8 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
 // Pool destruction: first restore still-protected pages to writable (the pool memory may be reused for something else once returned to the game), then mark invalid
 void nvn_dirty_remove_range(const void *mem) {
     pthread_mutex_lock(&g_slot_mu);
-    range_t *r = NULL; int n = atomic_load(&g_nr);
-    for (int i = 0; i < n && !r; i++) if (live_at(i) && rg(i)->mem == (uintptr_t)mem) r = rg(i);   // Match by the pool's exact start: an adjacent pool sharing a page may have the same rounded base
+    range_t *r = NULL; int r_slot = -1, n = atomic_load(&g_nr);
+    for (int i = 0; i < n && !r; i++) if (live_at(i) && rg(i)->mem == (uintptr_t)mem) { r = rg(i); r_slot = i; }   // Match by the pool's exact start: an adjacent pool sharing a page may have the same rounded base
     if (r) {
         atomic_fetch_add(&g_range_epoch, 1);
         prep_write((void *)rb(r), re(r) - rb(r));
@@ -364,6 +374,7 @@ void nvn_dirty_remove_range(const void *mem) {
             r->shared_n = 0;
         }
         atomic_store(&r->live, 0);   // seq_cst: against pin (the reuse in add_range reads the pin count)
+        if (r_slot >= 0 && r_slot < g_free_hint) g_free_hint = r_slot;
         atomic_fetch_sub(&g_live, 1);
         atomic_fetch_add(&g_range_epoch, 1);
     }

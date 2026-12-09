@@ -67,7 +67,7 @@ typedef struct thr {
     _Atomic uint64_t hand_epoch;   // this thread's current handoff: threads it makes runnable belong to it until its next thread SVC returns (svc_thread)
     struct thr *start_by; uint64_t start_epoch;   // the lower-priority thread on this core whose StartThread holds for this thread, and that handoff (dm_thread_service_request)
     pthread_cond_t hcv; int hwait, hcv_init;   // this thread's handoff wait, initialized on first use (G held)
-    struct { struct thr *by; uint64_t epoch; } hand[4]; int nhand;   // the handoffs this thread was made runnable for (its waker's, then those the waker belonged to), until it blocks (note_runnable / hand_leave)
+    struct { struct thr *by; uint64_t epoch; } hand[4]; _Atomic int nhand;   // the handoffs this thread was made runnable for (its waker's, then those the waker belonged to), until it blocks (note_runnable / hand_leave)
     _Atomic int *host_work;    // points at the thread's dm_host_work (registered when the thread starts)
     int native_wait;          // nesting depth of a blocking native HLE wait (G held)
     int host_owned;            // a guest thread the host created itself (dm_guest_thread_spawn): it waits in host code and is not one of the game's threads
@@ -138,6 +138,7 @@ static inline int g_cond_wait(pthread_cond_t *cv, const struct timespec *dl) {
 #define MAX_H 4096
 static struct { int type; void *obj; } g_h[MAX_H];
 static pthread_key_t g_keythr;
+static _Thread_local thr_t *t_cur_thr;
 static uint64_t g_next_id = 0x51;
 static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
 
@@ -151,7 +152,7 @@ static uint32_t h_new(int type, void *obj) {     // Caller holds G
     return h;
 }
 static void *h_peek(uint32_t h, int type) {      // Lookup only, no report
-    if (h == H_CUR_THREAD && type == O_THREAD) return pthread_getspecific(g_keythr);
+    if (h == H_CUR_THREAD && type == O_THREAD) return t_cur_thr;
     unsigned i = h - 0x1000;
     if (i == 0 || i >= MAX_H || g_h[i].type != type) return NULL;
     return g_h[i].obj;
@@ -162,7 +163,7 @@ static void *h_get(uint32_t h, int type) {       // Reports if not found (a wron
     return o;
 }
 static thr_t *cur(void) {
-    thr_t *t = pthread_getspecific(g_keythr);
+    thr_t *t = t_cur_thr;
     if (!t) die("thread SVC called from a non-guest thread");
     return t;
 }
@@ -170,7 +171,7 @@ static thr_t *cur(void) {
 // the caller's core runs until it blocks before the signalling thread continues.
 // See docs/reference/threads.md, "Same-core wake handoffs", for the movie lifetime failure this prevents.
 // svc_thread calls it after waking such a thread. Wait for guest blocking, not a host dispatch snapshot or a wall-clock deadline: neither establishes that the work has finished.
-void dm_thread_mark_host(void) { thr_t *t = pthread_getspecific(g_keythr); if (t) t->host_owned = 1; }
+void dm_thread_mark_host(void) { thr_t *t = t_cur_thr; if (t) t->host_owned = 1; }
 // Holding G. wake() clears wkind before the pthread resumes; it must already count as runnable in that window, even if Mach still reports WAITING / STOPPED.
 // Explicit host GPU work and contended native codec locks do not occupy a guest core. Ordinary host dispatch delays and HLE calls do, until a guest wait / sleep / exit or a service request (dm_thread_service_request) says otherwise.
 static int thr_runnable(const thr_t *t) {
@@ -178,7 +179,8 @@ static int thr_runnable(const thr_t *t) {
 }
 // Holding G. Whether t was made runnable for self's current handoff (by self, or by a thread that was) and has not blocked since
 static int thr_in_handoff(const thr_t *t, const thr_t *self) {
-    for (int i = 0; i < t->nhand; i++) if (t->hand[i].by == self && t->hand[i].epoch == self->hand_epoch) return 1;
+    int nh = atomic_load_explicit(&t->nhand, memory_order_relaxed);
+    for (int i = 0; i < nh; i++) if (t->hand[i].by == self && t->hand[i].epoch == self->hand_epoch) return 1;
     return 0;
 }
 // Holding G. t stopped running guest code on its core (it blocked, exited or was paused): the threads waiting in a handoff it held look again (dm_yield_to_core_peers).
@@ -187,14 +189,15 @@ static pthread_cond_t g_hand_cv = PTHREAD_COND_INITIALIZER;
 static int g_hand_waiters;
 static _Atomic uint64_t g_hand_timeouts;   // timed rechecks, read by the unlocked thread dump
 static void hand_signal(thr_t *t) {
-    for (int i = 0; i < t->nhand; i++) {
+    int nh = atomic_load_explicit(&t->nhand, memory_order_relaxed);
+    for (int i = 0; i < nh; i++) {
         thr_t *by = t->hand[i].by;
         if (by->hwait && by->hand_epoch == t->hand[i].epoch) pthread_cond_signal(&by->hcv);
     }
     if (g_hand_waiters) pthread_cond_broadcast(&g_hand_cv);
 }
 // Holding G. t blocked (a guest wait, a timed sleep, YieldToAnyThread): it gave its core back, so it no longer holds the threads whose handoff made it runnable
-static void hand_leave(thr_t *t) { hand_signal(t); t->nhand = 0; t->start_by = NULL; }
+static void hand_leave(thr_t *t) { hand_signal(t); atomic_store_explicit(&t->nhand, 0, memory_order_release); t->start_by = NULL; }
 // A file system call is a request to fsp-srv on Horizon: svcSendSyncRequest blocks the caller until the service replies, and a lower-priority thread of its core runs meanwhile.
 // The host answers in the caller's own thread, so without this the caller never gives up its core and its waker stays held until it blocks or exits. Digimon Story Cyber Sleuth's
 // save manager (main+0x16cdf0 and its neighbours) sets its busy flag after StartThread returns, and its priority-38 worker clears it last thing: on Horizon the worker's first request lets
@@ -221,10 +224,10 @@ void dm_thread_service_connect(void) {
 #define SERVICE_START_WAIT_NS 5000000
 #define SERVICE_ROUND_TRIP_NS 200000
 void dm_thread_service_request(void) {
-    thr_t *me = pthread_getspecific(g_keythr);
-    if (!me) return;
+    thr_t *me = t_cur_thr;
+    if (!me || !atomic_load_explicit(&me->nhand, memory_order_acquire)) return;
     g_lock();
-    if (!me->nhand) { g_unlock(); return; }
+    if (!atomic_load_explicit(&me->nhand, memory_order_relaxed)) { g_unlock(); return; }
     thr_t *by = me->start_by; uint64_t epoch = me->start_epoch;
     hand_leave(me);
     me->start_by = by;   // thr_free clears it if the starter goes away during the wait
@@ -331,12 +334,14 @@ static thr_t *pick(int kind, uint64_t a) {
 // t joins the waker's current handoff and those the waker is part of: Metroid Dread's main thread (priority 44) waits for its movie dispatcher (30),
 // and for the worker (30) the dispatcher wakes in turn, though the dispatcher's wake of an equal-priority thread is no handoff of its own
 static void note_runnable(thr_t *t) {
-    thr_t *self = pthread_getspecific(g_keythr);
-    t->nhand = 0;
-    if (!self || self == t || t->host_owned) return;
-    t->hand[t->nhand].by = self; t->hand[t->nhand++].epoch = self->hand_epoch;
-    for (int i = 0; i < self->nhand && t->nhand < 4; i++)
-        if (self->hand[i].by != t && self->hand[i].by->hand_epoch == self->hand[i].epoch) t->hand[t->nhand++] = self->hand[i];   // only handoffs still in progress
+    thr_t *self = t_cur_thr;
+    if (!self || self == t || t->host_owned) { atomic_store_explicit(&t->nhand, 0, memory_order_release); return; }
+    int nh = 0;
+    t->hand[nh].by = self; t->hand[nh++].epoch = self->hand_epoch;
+    int snh = atomic_load_explicit(&self->nhand, memory_order_relaxed);
+    for (int i = 0; i < snh && nh < 4; i++)
+        if (self->hand[i].by != t && self->hand[i].by->hand_epoch == self->hand[i].epoch) t->hand[nh++] = self->hand[i];   // only handoffs still in progress
+    atomic_store_explicit(&t->nhand, nh, memory_order_release);
     if (t->prio < self->prio && t->mask == 1ull << (self->core & 63) && !(self->mask & ~t->mask)) self->yield_pending = 1;   // a waker that can run on another core is not held (dm_yield_to_core_peers)
 }
 // Holding G: signal t's condition once this hold of G ends (g_unlock / g_cond_wait), or now when the list is full
@@ -424,6 +429,7 @@ static const char *thr_name(thr_t *t, char *buf, size_t n);
 static void thread_exit(thr_t *t);
 static void *thread_main(void *p) {
     thr_t *t = p;
+    t_cur_thr = t;
     pthread_setspecific(g_keythr, t);
     // CreateThread may already have linked t into g_all: readers and SetThreadPriority hold G.
     g_lock();
@@ -450,7 +456,9 @@ static void thr_free(thr_t *t) {   // Holding G; unlink from the all-threads cha
     for (thr_t **p = &g_all; *p; p = &(*p)->all) if (*p == t) { *p = t->all; break; }
     for (thr_t *u = g_all; u; u = u->all)   // no handoff entry may point at the freed object (note_runnable reads the waker's epoch)
     {
-        for (int i = 0; i < u->nhand; ) if (u->hand[i].by == t) u->hand[i] = u->hand[--u->nhand]; else i++;
+        int unh = atomic_load_explicit(&u->nhand, memory_order_relaxed);
+        for (int i = 0; i < unh; ) if (u->hand[i].by == t) u->hand[i] = u->hand[--unh]; else i++;
+        atomic_store_explicit(&u->nhand, unh, memory_order_release);
         if (u->start_by == t) u->start_by = NULL;
     }
     pthread_cond_destroy(&t->cv); pthread_cond_destroy(&t->pcv); if (t->hcv_init) pthread_cond_destroy(&t->hcv); free(t);
@@ -474,6 +482,7 @@ static void thread_exit(thr_t *t) {
     if (atomic_load(&t->pause_req)) pthread_cond_broadcast(&t->pcv);   // wake an in-flight SetThreadActivity wait at once
     hand_signal(t);         // a handoff it held ends here
     wake_sync_waiters(t);   // Complete synchronization waits on this thread
+    t_cur_thr = NULL;
     pthread_setspecific(g_keythr, NULL);
     if (t->closed && !t->refs) thr_free(t);
     g_unlock();
@@ -514,19 +523,21 @@ static void on_pause_sig(int sig, siginfo_t *si, void *uc_) {
 }
 // called by the gate on SVC entry / exit (gate_dispatch in hle.c)
 void thr_svc_enter(uint64_t *regs, uint64_t pc) {
-    thr_t *t = pthread_getspecific(g_keythr); if (!t) return;
-    t->svc_pc = pc; t->svc_x18 = (uint64_t)(uintptr_t)pthread_getspecific(g_key18); atomic_store(&t->svc_regs, regs); atomic_fetch_or(&t->svc_state, 1);
+    thr_t *t = t_cur_thr; if (!t) return;
+    t->svc_pc = pc; t->svc_x18 = (uint64_t)(uintptr_t)pthread_getspecific(g_key18);
+    atomic_store_explicit(&t->svc_regs, regs, memory_order_relaxed);
+    atomic_fetch_or(&t->svc_state, 1);
     if (atomic_load_explicit(&t->qos_pending, memory_order_relaxed) && atomic_exchange(&t->qos_pending, 0)) {
         g_lock(); qos_apply(t); g_unlock();
     }
-    if (atomic_load(&t->pause_req)) { g_lock(); if (t->pause_req && !t->paused) { t->paused = 1; pthread_cond_broadcast(&t->pcv); } g_unlock(); }
+    if (atomic_load_explicit(&t->pause_req, memory_order_seq_cst)) { g_lock(); if (t->pause_req && !t->paused) { t->paused = 1; pthread_cond_broadcast(&t->pcv); } g_unlock(); }
 }
 void thr_svc_leave(void) {
-    thr_t *t = pthread_getspecific(g_keythr); if (!t) return;
-    int in = 1; if (atomic_compare_exchange_strong(&t->svc_state, &in, 0)) { atomic_store(&t->svc_regs, NULL); return; }   // no pause requested: G is not needed (every other thread's SVC takes it)
+    thr_t *t = t_cur_thr; if (!t) return;
+    int in = 1; if (atomic_compare_exchange_strong(&t->svc_state, &in, 0)) { atomic_store_explicit(&t->svc_regs, NULL, memory_order_relaxed); return; }   // no pause requested: G is not needed (every other thread's SVC takes it)
     g_lock();
     while (t->pause_req) { t->paused = 1; pthread_cond_broadcast(&t->pcv); g_cond_wait(&t->pcv, NULL); }
-    t->paused = 0; atomic_fetch_and(&t->svc_state, ~1); atomic_store(&t->svc_regs, NULL);
+    t->paused = 0; atomic_fetch_and(&t->svc_state, ~1); atomic_store_explicit(&t->svc_regs, NULL, memory_order_relaxed);
     g_unlock();
 }
 static void pause_install(void) {
@@ -649,6 +660,7 @@ uint32_t svc_thread_main_init(void) {
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
     pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc;
     g_lock(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; g_unlock();
+    t_cur_thr = t;
     pthread_setspecific(g_keythr, t);
     guest_thread_set_handle(t->handle);   // main.c ran guest_thread_init before this, and no guest code has run yet
     pthread_setname_np("0x1001 main thread");

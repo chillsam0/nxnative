@@ -324,7 +324,9 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
     else if (o->mem) { mtl_pool_add_flags(o->mem, o->size, o->flags); nvn_dirty_add_range(o->mem, o->size); }
     if (o->mem && !(o->flags & 0x200)) dm_device_share(share_mem, o->size, 1);   // the GPU maps the storage: the host refuses to unmap it until Finalize, as Horizon does (hle_svc.c)
     if (!o->mem && !(o->flags & 0x200)) LOG("[RED] MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
-    if (getenv("DM_NVN_VLOG")) { LOG("[nvn] MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, (unsigned long long)o->size, o->flags); void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
+    static int g_nvn_vlog = -1;
+    if (g_nvn_vlog < 0) g_nvn_vlog = getenv("DM_NVN_VLOG") != NULL;
+    if (g_nvn_vlog) { LOG("[nvn] MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, (unsigned long long)o->size, o->flags); void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
     OLOG("MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, o->size, o->flags);
     return 1;
 }
@@ -538,6 +540,67 @@ NVN(nvnTextureBuilderGetSparseTileLayout, void, const NVNtextureBuilder *b, NVNt
 // stamp: dirty-page generation at registration (tex_dirty_upload); span: its tracked range (nvn_dirty_span), so a check needs no search over every pool; edge_h: hashes of its bytes in its edge pages at the stamp (ft_edges_take), edged = they hold
 typedef struct { const uint8_t *mem; uint64_t size; tex_t t; uint64_t stamp; const void *span; uint64_t edge_h[2]; int edged; } flush_tex;
 static flush_tex *g_ft; static size_t g_nft, g_cft; static pthread_mutex_t g_ft_mu = PTHREAD_MUTEX_INITIALIZER;
+// Open-addressing serial -> index table for O(1) ft_del / nvn_ft_written / nvn_ft_tracked, plus address bounds for ft_flush (g_ft_mu held)
+static uint64_t *g_ft_hk; static size_t *g_ft_hv; static size_t g_ft_hcap;
+static uintptr_t g_ft_min = UINTPTR_MAX, g_ft_max = 0;
+static inline size_t ft_hslot(uint64_t s, size_t mask) { s ^= s >> 33; s *= 0xff51afd7ed558ccdull; s ^= s >> 33; return (size_t)s & mask; }
+static void ft_ht_grow(size_t want) {
+    size_t nc = g_ft_hcap ? g_ft_hcap : 2048;
+    while (nc < want * 2) nc <<= 1;
+    uint64_t *nk = calloc(nc, sizeof *nk); size_t *nv = malloc(nc * sizeof *nv);
+    if (!nk || !nv) die("flush_tex hash table allocation failed");
+    size_t mask = nc - 1;
+    for (size_t i = 0; i < g_nft; i++) {
+        uint64_t s = g_ft[i].t.serial;
+        if (!s) continue;
+        size_t h = ft_hslot(s, mask);
+        while (nk[h]) h = (h + 1) & mask;
+        nk[h] = s; nv[h] = i;
+    }
+    free(g_ft_hk); free(g_ft_hv); g_ft_hk = nk; g_ft_hv = nv; g_ft_hcap = nc;
+}
+static inline void ft_ht_set(uint64_t s, size_t idx) {
+    if (!s) return;
+    if ((g_nft + 1) * 2 >= g_ft_hcap) ft_ht_grow(g_nft + 1);
+    size_t mask = g_ft_hcap - 1, h = ft_hslot(s, mask);
+    while (g_ft_hk[h] && g_ft_hk[h] != s) h = (h + 1) & mask;
+    g_ft_hk[h] = s; g_ft_hv[h] = idx;
+}
+static inline size_t ft_ht_find(uint64_t s) {
+    if (!s || !g_ft_hcap) return SIZE_MAX;
+    size_t mask = g_ft_hcap - 1, h = ft_hslot(s, mask);
+    while (g_ft_hk[h]) {
+        if (g_ft_hk[h] == s) return g_ft_hv[h];
+        h = (h + 1) & mask;
+    }
+    return SIZE_MAX;
+}
+static inline void ft_ht_del(uint64_t s) {
+    if (!s || !g_ft_hcap) return;
+    size_t mask = g_ft_hcap - 1, h = ft_hslot(s, mask);
+    while (g_ft_hk[h]) {
+        if (g_ft_hk[h] == s) {
+            size_t hole = h, cur = (h + 1) & mask;
+            while (g_ft_hk[cur]) {
+                size_t want = ft_hslot(g_ft_hk[cur], mask);
+                if (((cur - want) & mask) >= ((cur - hole) & mask)) {
+                    g_ft_hk[hole] = g_ft_hk[cur]; g_ft_hv[hole] = g_ft_hv[cur]; hole = cur;
+                }
+                cur = (cur + 1) & mask;
+            }
+            g_ft_hk[hole] = 0; return;
+        }
+        h = (h + 1) & mask;
+    }
+}
+static inline void ft_remove_at(size_t i) {
+    ft_ht_del(g_ft[i].t.serial);
+    size_t last = --g_nft;
+    if (i != last) {
+        g_ft[i] = g_ft[last];
+        ft_ht_set(g_ft[i].t.serial, i);
+    }
+}
 // Serializes nvn_ft_poll's out-of-lock rewrite pass with nvnMemoryPoolFinalize (ft_drop_pool), so a poll never reads freed pool memory or resurrects g_cpu_pools after finalize. Lock order: g_ft_poll_mu → g_ft_mu / g_smu
 static pthread_mutex_t g_ft_poll_mu = PTHREAD_MUTEX_INITIALIZER;
 // Writes beside a registered texture (tex_dirty_upload). The tracker marks whole host pages (16 KB) dirty, and a texture's storage need not start or end on one: its first and last pages
@@ -591,13 +654,19 @@ static void ft_add(const tex_t *t) {
     if (DM_GAME_TEX_DIRTY_UPLOAD) ft_edges_take(&f);
     pthread_mutex_lock(&g_ft_mu);
     if (g_nft == g_cft && !(g_ft = realloc(g_ft, (g_cft = g_cft ? 2 * g_cft : 1024) * sizeof *g_ft))) die("flush_tex allocation failed");
-    g_ft[g_nft++] = f;
+    size_t idx = g_nft++;
+    g_ft[idx] = f;
+    ft_ht_set(f.t.serial, idx);
+    uintptr_t lo = (uintptr_t)f.mem, hi = lo + f.size;
+    if (lo < g_ft_min) g_ft_min = lo;
+    if (hi > g_ft_max) g_ft_max = hi;
     pthread_mutex_unlock(&g_ft_mu);
 }
 static void ft_del(uint64_t serial) {
     if (!DM_GAME_TEX_FLUSH_UPLOAD || !serial) return;
     pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft; i++) if (g_ft[i].t.serial == serial) { g_ft[i] = g_ft[--g_nft]; break; }
+    size_t i = ft_ht_find(serial);
+    if (i != SIZE_MAX) ft_remove_at(i);
     pthread_mutex_unlock(&g_ft_mu);
 }
 // A memory pool's Finalize ends every texture made on its storage, whether or not its texture objects have been finalized yet: drop them from g_ft before the pool's dirty range and
@@ -607,7 +676,7 @@ static void ft_drop_pool(const void *pool) {
     pthread_mutex_lock(&g_ft_poll_mu);
     pthread_mutex_lock(&g_ft_mu);
     for (size_t i = 0; i < g_nft;)
-        if (g_ft[i].t.pool == pool) g_ft[i] = g_ft[--g_nft]; else i++;
+        if (g_ft[i].t.pool == pool) ft_remove_at(i); else i++;
     pthread_mutex_unlock(&g_ft_mu);
     pthread_mutex_unlock(&g_ft_poll_mu);
 }
@@ -617,17 +686,16 @@ static void ft_drop_pool(const void *pool) {
 int nvn_ft_written(const tex_t *t) {
     if (!DM_GAME_TEX_DIRTY_UPLOAD || !t->serial) return 0;
     int r = 0; pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft; i++) if (g_ft[i].t.serial == t->serial) {
-        if (ft_written(&g_ft[i])) { r = 1; g_ft[i] = g_ft[--g_nft]; }
-        break; }
+    size_t i = ft_ht_find(t->serial);
+    if (i != SIZE_MAX && ft_written(&g_ft[i])) { r = 1; ft_remove_at(i); }
     pthread_mutex_unlock(&g_ft_mu);
     if (r) mtl_tex_cpu_written(t);
     return r;
 }
 int nvn_ft_tracked(uint64_t serial) {   // registered and not resolved yet: its storage holds whatever the CPU has written, and the GPU's writes (nvn_mtl.m gsb_store)
     if (!DM_GAME_TEX_FLUSH_UPLOAD || !serial) return 0;
-    int r = 0; pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft; i++) if (g_ft[i].t.serial == serial) { r = 1; break; }
+    pthread_mutex_lock(&g_ft_mu);
+    int r = ft_ht_find(serial) != SIZE_MAX;
     pthread_mutex_unlock(&g_ft_mu);
     return r;
 }
@@ -678,10 +746,10 @@ void nvn_ft_poll(void) {
     for (size_t i = 0; i < nhit; i++) {   // where the scan saw it, unless an entry was removed meanwhile (a removal moves the last entry into its place)
         size_t j = hit[i].at;
         if (j >= g_nft || g_ft[j].t.serial != hit[i].t.serial)
-            for (j = 0; j < g_nft && g_ft[j].t.serial != hit[i].t.serial; j++) {}
-        if (j == g_nft) continue;
+            j = ft_ht_find(hit[i].t.serial);
+        if (j == SIZE_MAX) continue;
         if (hit[i].how == MTL_REWRITE_GPU_NOW) { g_ft[j].stamp = st; ft_edges_take(&g_ft[j]); }   // its edges as they are now, read after st's protection
-        else g_ft[j] = g_ft[--g_nft];
+        else ft_remove_at(j);
     }
     pthread_mutex_unlock(&g_ft_mu);
     pthread_mutex_unlock(&g_ft_poll_mu);
@@ -689,8 +757,10 @@ void nvn_ft_poll(void) {
 static void ft_flush(const uint8_t *a, uint64_t n) {
     if (!DM_GAME_TEX_FLUSH_UPLOAD || !a || !n) return;
     pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft;)
-        if (g_ft[i].mem < a + n && a < g_ft[i].mem + g_ft[i].size) { mtl_tex_cpu_written(&g_ft[i].t); g_ft[i] = g_ft[--g_nft]; } else i++;
+    if (g_nft && (uintptr_t)a < g_ft_max && (uintptr_t)a + n > g_ft_min) {
+        for (size_t i = 0; i < g_nft;)
+            if (g_ft[i].mem < a + n && a < g_ft[i].mem + g_ft[i].size) { mtl_tex_cpu_written(&g_ft[i].t); ft_remove_at(i); } else i++;
+    }
     pthread_mutex_unlock(&g_ft_mu);
 }
 // Flushed ranges (every game): what the CPU published with nvnMemoryPoolFlushMappedRange, as disjoint [lo, hi) spans sorted by start (touching spans merge), dropped with their pool.
