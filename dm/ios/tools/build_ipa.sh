@@ -146,6 +146,10 @@ elif [ "$GFXAPI" != none ] && [ -f "$GD/shader_map.tsv" ]; then cp "$GD/shader_m
 if [ -f "$GD/pso_manifest.tsv.gz" ]; then cp "$GD/pso_manifest.tsv.gz" $TD/ || die "copy pso_manifest.tsv.gz"
 elif [ -f "$GD/pso_manifest.tsv" ]; then cp "$GD/pso_manifest.tsv" $TD/ || die "copy pso_manifest.tsv"
 else t "no $GD/pso_manifest.tsv(.gz): no bundled prewarm seed list"; fi
+if [ -f "$GD/achievements.tsv" ]; then cp "$GD/achievements.tsv" $TD/ || die "copy achievements.tsv"
+elif [ -f "$DM/games/$GAME/achievements.tsv" ]; then cp "$DM/games/$GAME/achievements.tsv" $TD/ || die "copy achievements.tsv"; fi
+if [ -d "$GD/achievements_icons" ]; then cp -R "$GD/achievements_icons" $TD/ || die "copy achievements_icons"
+elif [ -d "$DM/games/$GAME/achievements_icons" ]; then cp -R "$DM/games/$GAME/achievements_icons" $TD/ || die "copy achievements_icons"; fi
 # The launcher's settings for this game (Launcher.swift): dm/games/settings.tsv filtered by the profile, main's rewriter table and the game's languages (dm/games/settings.py);
 # the other programs' modules count for an import condition (vi-hdr), as on the Mac
 local settings_gfx=$GFXAPI

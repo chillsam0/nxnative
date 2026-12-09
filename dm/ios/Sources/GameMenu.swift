@@ -72,6 +72,15 @@ private func gameMenuItems() -> [UIMenuElement] {
     // First, above the layout and the settings: it is the one mid-game action a player reaches for often
     let shot = UIAction(title: GameMenuText.screenshot.text, image: UIImage(systemName: "camera")) { _ in front_screenshot_take() }
     items.insert(UIMenu(options: .displayInline, children: [shot]), at: 0)
+    let achTotal = dm_ach_count()
+    if achTotal > 0 {
+        let achDone = dm_ach_unlocked_count()
+        let ach = UIAction(title: "Achievements", image: UIImage(systemName: "trophy.fill")) { _ in
+            dm_achievements_show()
+        }
+        ach.subtitle = "\(achDone) / \(achTotal) unlocked"
+        items.insert(UIMenu(options: .displayInline, children: [ach]), at: 0)
+    }
     return items
 }
 

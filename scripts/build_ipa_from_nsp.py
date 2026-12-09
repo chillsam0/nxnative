@@ -1354,7 +1354,8 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
             continue
         out.append(line)
     text, kf, skf = '\n'.join(out) + '\n', derived_key(pdir), derived_split_key(pdir)   # beside the profile, not in it: no tool reads them as tables
-    key = fingerprint(('files', src), text)
+    icon_files = sorted(p for p in (g.dir / 'achievements_icons').iterdir() if p.is_file()) if (g.dir / 'achievements_icons').is_dir() else []
+    key = fingerprint(('files', src + icon_files), text)
     # What the split reads of the derived profile besides the tables it writes (split_profile_inputs): game.tsv's settings and the registered tables of SPLIT_TABLES the folder
     # copies (the hand-written facts). When only other copied files changed (the game's note, the prewarm list, geo_mesh.tsv, the patches.py link), the copies are made again and
     # the tables the split and the shader step wrote are kept, so the split's reuse holds: wiping them made the split run again on unchanged game files
@@ -1379,6 +1380,8 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
                     # A copy would claim the same builds twice (patch_nso.py stops on that). frame_step_builds reads a missing file as no table.
                     if os.name != 'nt': raise
             else: shutil.copyfile(p, pdir / p.name)
+        if (g.dir / 'achievements_icons').is_dir():
+            shutil.copytree(g.dir / 'achievements_icons', pdir / 'achievements_icons', dirs_exist_ok=True)
         kf.write_text(f'{key}\n'); skf.write_text(f'{skey}\n')
     why = 'no folder yet' if not (pdir / 'game.tsv').is_file() else 'game.tsv changed since' if not game_kept() else None
     if not why:
@@ -4406,6 +4409,12 @@ def _main(args, cleanup):
             if args.survey_only or SURVEY_ONLY: return
             facts['survey'] = str((nsp_dir.parent if existing else home) / f'{app:016X}_survey' / 'survey.md')
             write_profile(pdir / f'{app:016X}', app, facts, program_of=(getattr(args, 'in_programs', None) or {}).get('program_of'))
+        # Sync bundled achievements catalog/icons from dm/games/<title_id>/ into provisional profile (works even without game.tsv)
+        repo_ach_dir = repo / 'dm/games' / f'{app:016X}'
+        if (repo_ach_dir / 'achievements.tsv').is_file():
+            shutil.copy2(repo_ach_dir / 'achievements.tsv', pdir / f'{app:016X}' / 'achievements.tsv')
+        if (repo_ach_dir / 'achievements_icons').is_dir():
+            shutil.copytree(repo_ach_dir / 'achievements_icons', pdir / f'{app:016X}' / 'achievements_icons', dirs_exist_ok=True)
         # the profile folder joins the search path of game.py, which the shader tools, make and build_ipa.sh all use (DM_GAMES_DIR)
         os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
         if force and gamemod.by_title(app, own):   # dm/games has the game too: every tool (game.py, make, build_ipa.sh) takes the provisional profile first (DM_GAMES_FIRST)

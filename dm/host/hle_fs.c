@@ -24,6 +24,7 @@
 #include <ctype.h>
 #include <fts.h>
 #include "save_sync.h"
+__attribute__((weak)) void dm_ach_save_committed(const char *dir) { (void)dir; }   // strong definition in hle_achievements.c
 
 #define RES_PATH_NOT_FOUND 0x202u      // fs module 2, description 1
 #define RES_PATH_EXISTS    0x402u      // fs module 2, description 2
@@ -63,7 +64,7 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry layout");
 #define FH_OUT(h) ((uint64_t)(h) << 4)
 #define FH_IN(h) ((uint64_t)(h) >> 4)
 typedef struct {
-    char name[32]; char dir[1024]; char overlay[4096]; char commit[1024];
+    char name[32]; size_t name_len; char dir[1024]; char overlay[4096]; char commit[1024];
     romfs_img *img;                  // non-NULL: dir is a RomFS image file
     int ro, immutable;
     int releasable;                  // save data, add-on content and cache storage release their names at Unmount
@@ -78,7 +79,7 @@ typedef struct {
 static mount_t g_mnt[MAX_MOUNT];   // commit non-empty = transactional save mount
 static int g_nmnt;
 // Whether entry m is mounted under the n-byte name s; a released entry (host_unmount) is under none
-static int mnt_is(const mount_t *m, const char *s, size_t n) { return !m->released && strlen(m->name) == n && !strncmp(m->name, s, n); }
+static int mnt_is(const mount_t *m, const char *s, size_t n) { return !m->released && m->name_len == n && !memcmp(m->name, s, n); }
 static int mnt_named(const mount_t *m, const char *name) { return mnt_is(m, name, strlen(name)); }
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_path_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -251,7 +252,8 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
         } else if (m->txn_root < 0 && m->ro == ro && m->immutable == immutable) back = i;
     }
     if (!txn && back >= 0) {
-        strlcpy(g_mnt[back].name, name, sizeof g_mnt[0].name);
+        g_mnt[back].name_len = strlcpy(g_mnt[back].name, name, sizeof g_mnt[0].name);
+        if (g_mnt[back].name_len >= sizeof g_mnt[0].name) g_mnt[back].name_len = sizeof g_mnt[0].name - 1;
         strlcpy(g_mnt[back].overlay, ov, sizeof g_mnt[0].overlay);
         g_mnt[back].released = 0;
         atomic_fetch_add(&g_mnt[back].mount_gen, 1);
@@ -263,7 +265,8 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
     if (back < 0 && g_nmnt >= MAX_MOUNT) die("mount table full");
     int slot = back >= 0 ? back : g_nmnt++;
     mount_t *m = &g_mnt[slot];
-    strlcpy(m->name, name, sizeof m->name);
+    m->name_len = strlcpy(m->name, name, sizeof m->name);
+    if (m->name_len >= sizeof m->name) m->name_len = sizeof m->name - 1;
     m->ro = ro; m->immutable = immutable; m->releasable = releasable; m->released = 0;
     strlcpy(m->overlay, ov, sizeof m->overlay);
     atomic_fetch_add(&m->mount_gen, 1);
@@ -768,7 +771,13 @@ static void sdk_handle_forget(uint64_t h) {
     pthread_mutex_unlock(&g_sdk_h_lock);
 }
 static int sdk_mounted(const char *name) {
-    int (*is_mounted)(const char *) = guest_sym("_ZN2nn2fs9IsMountedEPKc");
+    static _Atomic(void *) cached_fn;
+    static _Atomic int resolved;
+    int (*is_mounted)(const char *) = (int (*)(const char *))atomic_load_explicit(&cached_fn, memory_order_acquire);
+    if (!is_mounted && !atomic_load_explicit(&resolved, memory_order_acquire)) {
+        void *f = guest_sym("_ZN2nn2fs9IsMountedEPKc");
+        if (f) { atomic_store_explicit(&cached_fn, f, memory_order_release); atomic_store_explicit(&resolved, 1, memory_order_release); is_mounted = f; }
+    }
     return name && is_mounted && is_mounted(name);
 }
 static int path_mount_name(const char *path, char *name, size_t n) {   // the mount name, the part before ':' as in FindFileSystem; 0 without one
@@ -1346,6 +1355,7 @@ static Result commit_mount_locked(int i, int *notify_error) {
         LOG("save commit #%d: %s swapped atomically into %s (%d save writes so far) (clone + swap %llu us, since this transaction's first write %llu us)", ++n, g_mnt[i].dir, g_mnt[i].commit, atomic_load(&g_save_writes),
             (unsigned long long)((tc2 - tc1) / 1000), (unsigned long long)(tw0 ? (tc2 - tw0) / 1000 : 0)); atomic_fetch_add(&g_save_commits, 1);
         if (g_mnt[txn].sync_user >= 0) save_sync_committed_user(g_mnt[txn].sync_user);   // wakes the cloud sender, which takes one consistent committed snapshot through dm_fs_snapshot_committed above (save_sync.h)
+        dm_ach_save_committed(g_mnt[i].commit);
     }
     return r;
 }

@@ -1,0 +1,40 @@
+# Nine Sols (0100D810170D0000) — all 35 official achievements
+# Hooked automatically via Unity IL2CPP AchievementData::OnAcquired & FlagInitStart (OBS_ACHIEVEMENT, param mode 6, GameFlagBase.SaveID @ +0x18)
+# Global player unlock percentages from Steam (App ID 1809540); icons in achievements_icons/
+# Columns: id	title	description	global_pct	hidden	trigger
+id	title	description	global_pct	hidden	trigger
+Ach_Main_A1_Finished	My Revenge Starts Here	Defeat Baichang.	83.4	1	hook:44afdea57f0f04079bd35463d89f2ed6
+Ach_Main_A2_Finished	I'm Coming for You, Old Friend	Defeat Yingzhao.	59.0	1	hook:db2e9d55ec48a7649a194862946adfc0
+Ach_Main_A3_Finished	Reap What You Sow	Defeat Goumang.	47.9	1	hook:4e0915911927c5d4d935cc2858de83bc
+Ach_Main_A4_Finished	You Should Respect Your Elders	Defeat Yanlao.	42.2	1	hook:a4c83e6573b96d44da802cac21c96ce3
+Ach_Main_Jail_Finished	Jail Break	Successfully escape from prison.	40.5	1	hook:fd284be1a58ce544d90dc9fb54101170
+Ach_Main_A5_Finished	No Pain, No Gain	Defeat Jiequan.	37.7	1	hook:818f7640ea2ae6d42babd5dd86b14e03
+Ach_Main_A7_Finished	Wake Up From My Sin	Defeat Lady Ethereal.	36.3	1	hook:f32ae11d4253a0541ac201f813836b9e
+Ach_Main_A10_Finished	Come, Sweet Death	Defeat Ji.	33.6	1	hook:b30ef29cf9a1ea14fbcc707891952021
+Ach_Main_A9_Finished	We Have Each Other	Defeat Fuxi and Nuwa.	33.0	1	hook:5c7cdf6c49cdee743bcf447cfd3e23a8
+Ach_Main_A11_Finished	Learned From the Best	Defeat Eigong.	27.0	1	hook:3dde68f03bf755948a461748cdd23935
+Ach_Main_Good_End	Shooting Star	Witness the end of New Kunlun.	19.5	1	hook:c724f50979017514aa8663e4c2030311
+Ach_Main_Bad_End	Home Sweet Home	Return to the home world of Solarian.	20.0	1	hook:12dde04b5ce13b24e8d7bc1021f98bf9
+Ach_Main_NormalMode_Finished	Fight Through Hardship	Finish Nine Sols on Standard Mode.	22.7	0	hook:a3cf7bbb62331c94e960ba1e1e75e95a
+Ach_Op_Poison_Jie	Fight Dirty	Use the Gene Eradicator to fight Jiequan.	28.4	1	hook:3bb72071ddc537041ac3a310b95977fd
+Ach_Op_Save_Village	The Cavalry's Here	Rescue the people of the Peach Blossom Village.	35.8	1	hook:ca0c802482badb44982678d257774b2f
+Ach_Op_Shennong_Finished	Passing on the Torch	Help Shennong become the leader of Peach Blossom Village.	23.2	1	hook:e474d8d4a45d85c48bbb2e090aa823f4
+Ach_Op_ChiYou_Finished	Rest for the Wicked	Help Chiyou bring peace to Xingtian.	18.9	1	hook:4b9bad5318a60194da9268e1749f46b5
+Ach_Op_9000_Finished	Found You	Help Shanhai 9000 find Chien.	19.7	1	hook:29b593c15fe754a4284653af0ac9b32b
+Ach_Op_Cat_Founded	Evolution	Discover a tremendous secret.	27.0	1	hook:cd33d463ca02a8c4f8273c2b4a1c5bfc
+Ach_Op_MagicalBean_Finished	Magical Bean	Help Shuanshuan unlock the true potential of agriculture.	29.5	1	hook:0913a028109f338429c78a383b4b5e5c
+Ach_Op_AllFish_Saved	Repurposed	Use the Fortune teller machine crafted by Shuanshuan.	17.2	1	hook:bc1731dadc15efa4d9e81f02af8ae168
+Ach_Op_Lear_Finished	Across Time and Space	Bid farewell to Lear.	30.3	1	hook:4ca190076c45a2145a2409a436edb5af
+Ach_Op_A9MusicBell_Finished	Blessed Messages	Discover the message board for blessings upon the Departure of New Kunlun's Voyage.	24.2	0	hook:a90e3ce7c2048a24daf83e5cad4e852e
+Ach_Op_A3MusicBell_Finished	Do Re Mi So La	Unravel the mystery of the Daybreak Tower's music sheet.	34.8	0	hook:0155af74cb4577f47a45ee943fc8ca5f
+Ach_Col_Skill_Finished	The Warrior Within	Master all skills in the skill tree.	21.2	0	hook:1770132101738cb458dbd26b57188d5e
+Ach_Col_All_Item	Treasure Hunter	Find all resources and information marked by Shanhai 9000.	16.0	0	hook:3f97a4d7ef670e742ae9979589e02051
+Ach_Col_All_Jade	Well Prepared	Collect every Jade.	20.4	0	hook:b2c7ebb0dd1f24d45ae3a03e1f38b071
+Ach_Col_All_Arrow	My Most Trusted Friend	Max out the ammo capacity of the Azure Bow and obtain Cloud Piercer X, Thunder Buster X, and Shadow Hunter X.	18.9	0	hook:0317ad5156bb53646a8cf8937c3f2642
+Ach_Col_All_Health	I'm Yi, I Have a Drinking Problem	Drink all the wine brewed by Shennong.	24.8	0	hook:44f53e41e4fd7f54b9963858ccd8ead1
+Ach_Col_All_Miniboss	One Man Army	Defeat every optional miniboss.	25.5	0	hook:8d7eb9b42c52d6e43b8dd826dbf7e472
+Ach_Misc_Pot_Breaked	What Have You Done?!	Break the clay pot made by Shuanshuan	18.7	0	hook:919391ac66603a441843307c3c1d78a7
+Ach_Misc_RoboFight	Robo Fight!	Defeat Tianshou while driving a robot.	15.2	0	hook:aff9ab3bc1857ea4d9caba182bbbba4e
+Ach_Misc_Coin_Sold	Stonks!	Recycle Shuanshuan's coin.	27.0	0	hook:73a4ab79816bd5f429b55ea047187da9
+Ach_Misc_Fish_Killed	You Bastard...	Obtain map data from Shanhai 9000 by force.	27.9	0	hook:b3455a35f33e8e64daf243e923dfd5f0
+Ach_Op_XuanXuan_Finished	Gimme Gimme	Establish a deep relationship with Shuanshuan.	32.6	0	hook:7e2593e930221b94d837ba7399b0d0cc

@@ -2650,3 +2650,111 @@ void front_gpu_lost(void) {
         [win toggleFullScreen:nil];
     });
 }
+
+// Achievement unlocked toast banner (achievements.h): dark frosted pill at the top center of the game window.
+// Coalesces bursts of 4+ unlocks arriving within 250 ms (e.g. save-load sync) into one summary banner.
+static NSMutableArray<NSDictionary *> *g_mac_ach_burst, *g_mac_ach_queue;
+static BOOL g_mac_ach_showing, g_mac_ach_burst_sched;
+
+static void mac_ach_show_next(void) {
+    if (!g_mac_ach_queue.count) { g_mac_ach_showing = NO; return; }
+    NSView *root = g_win.contentView;
+    if (!root) { g_mac_ach_showing = NO; [g_mac_ach_queue removeAllObjects]; return; }
+    g_mac_ach_showing = YES;
+    NSDictionary *item = g_mac_ach_queue.firstObject;
+    [g_mac_ach_queue removeObjectAtIndex:0];
+
+    NSVisualEffectView *pill = [NSVisualEffectView new];
+    pill.translatesAutoresizingMaskIntoConstraints = NO;
+    pill.material = NSVisualEffectMaterialHUDWindow;
+    pill.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    pill.state = NSVisualEffectStateActive;
+    pill.wantsLayer = YES;
+    pill.layer.cornerRadius = 16;
+    pill.layer.borderWidth = 1;
+    pill.layer.borderColor = [NSColor colorWithRed:1.0 green:0.84 blue:0.35 alpha:0.45].CGColor;
+
+    NSTextField *eye = [NSTextField labelWithString:item[@"eyebrow"]];
+    eye.font = [NSFont systemFontOfSize:10 weight:NSFontWeightBold];
+    eye.textColor = [NSColor colorWithRed:1.0 green:0.84 blue:0.35 alpha:0.95];
+
+    NSTextField *ttl = [NSTextField labelWithString:item[@"title"]];
+    ttl.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
+    ttl.textColor = NSColor.whiteColor;
+
+    NSTextField *dsc = [NSTextField labelWithString:item[@"desc"]];
+    dsc.font = [NSFont systemFontOfSize:11.5];
+    dsc.textColor = [NSColor colorWithWhite:0.82 alpha:1.0];
+
+    NSStackView *st = [NSStackView stackViewWithViews:@[eye, ttl, dsc]];
+    st.orientation = NSUserInterfaceLayoutOrientationVertical;
+    st.alignment = NSLayoutAttributeLeading;
+    st.spacing = 2;
+    st.translatesAutoresizingMaskIntoConstraints = NO;
+    [pill addSubview:st];
+    [root addSubview:pill];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [pill.centerXAnchor constraintEqualToAnchor:root.centerXAnchor],
+        [pill.topAnchor constraintEqualToAnchor:root.topAnchor constant:20],
+        [pill.widthAnchor constraintGreaterThanOrEqualToConstant:260],
+        [pill.widthAnchor constraintLessThanOrEqualToConstant:420],
+        [st.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:16],
+        [st.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-16],
+        [st.topAnchor constraintEqualToAnchor:pill.topAnchor constant:10],
+        [st.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-10],
+    ]];
+
+    pill.alphaValue = 0;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.28;
+        pill.animator.alphaValue = 1;
+    } completionHandler:^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+                ctx.duration = 0.25;
+                pill.animator.alphaValue = 0;
+            } completionHandler:^{
+                [pill removeFromSuperview];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    mac_ach_show_next();
+                });
+            }];
+        });
+    }];
+}
+
+void front_achievement_unlocked(const char *id, const char *title, const char *desc, float global_pct) {
+    (void)id;
+    NSString *t = title ? @(title) : @"Achievement";
+    NSString *d = desc ? @(desc) : @"";
+    NSString *eye = (global_pct > 0 && global_pct < 10.0f) ? @"ULTRA RARE ACHIEVEMENT"
+                  : (global_pct > 0 && global_pct < 40.0f) ? @"RARE ACHIEVEMENT · GOLD"
+                  : (global_pct > 0 && global_pct < 70.0f) ? @"ACHIEVEMENT UNLOCKED · SILVER"
+                  : @"ACHIEVEMENT UNLOCKED";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_win) return;
+        if (!g_mac_ach_burst) g_mac_ach_burst = [NSMutableArray array];
+        if (!g_mac_ach_queue) g_mac_ach_queue = [NSMutableArray array];
+        [g_mac_ach_burst addObject:@{ @"eyebrow": eye, @"title": t, @"desc": d }];
+        if (!g_mac_ach_burst_sched) {
+            g_mac_ach_burst_sched = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                g_mac_ach_burst_sched = NO;
+                NSArray *batch = [g_mac_ach_burst copy];
+                [g_mac_ach_burst removeAllObjects];
+                if (batch.count >= 4) {
+                    [g_mac_ach_queue addObject:@{
+                        @"eyebrow": @"ACHIEVEMENTS SYNCED",
+                        @"title": [NSString stringWithFormat:@"%lu Achievements Unlocked", (unsigned long)batch.count],
+                        @"desc": @"Progress synced from save",
+                        @"points": @(0)
+                    }];
+                } else {
+                    [g_mac_ach_queue addObjectsFromArray:batch];
+                }
+                if (!g_mac_ach_showing) mac_ach_show_next();
+            });
+        }
+    });
+}

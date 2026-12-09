@@ -1,0 +1,46 @@
+# Well Dweller (0100217023F6C000) — all 41 official achievements
+# Hooked automatically via gml_Script_scr_achievement (OBS_ACHIEVEMENT, param=1)
+# Global player unlock percentages from Steam (App ID 3699590); icons in achievements_icons/
+# Columns: id	title	description	global_pct	hidden	trigger
+id	title	description	global_pct	hidden	trigger
+01_groundskeeper	Dark Garden	Defeat the Groundskeeper	88.7	0	hook
+02_hunter	Snatched Up	Meet the Hunter	83.5	0	hook
+03_campfire	A Warm Fire	Go camping with Ilda	78.9	0	hook
+04_swarm	Buggy Business	Defeat The Swarm	75.9	0	hook
+05_drains	Down the Drain	Defeat the Lady of the Drains	68.5	0	hook
+06_egbert	Littlest Bird	Collect Egbert	68.5	0	hook
+07_queen	Hide and Seek	Evade the Queen	65.0	1	hook
+08_vessel	Into the Deep	Gain access to a water vessel	61.6	0	hook
+09_twins	Double Trouble	Collect Thimble and Thistle	60.8	0	hook
+10_king	Fancy Feast	Win over the Forest King	59.4	0	hook
+11_starsinger	Song of the Stars	Defeat the Starsinger	60.4	0	hook
+12_magda	In the Dollmaker's House	Collect Magda	59.1	0	hook
+13_sevensons	Stormy Night	Defeat the Shrine of the Seven Sons	60.9	0	hook
+14_looter	Stitched Up	Put Looter back together again	59.0	0	hook
+15_gravedigger	Dig Deep	Defeat the Gravedigger	57.8	0	hook
+16_webdrench	Late Night Guest	Escape Webdrench Inn	57.6	1	hook
+17_silverdoll	Sharp and Shiny	Defeat the Silver Doll	56.4	1	hook
+18_queen	The End	Battle the Queen	55.7	1	hook
+19_hat	The King's Cap	Buy a festive hat	59.7	0	hook
+20_shop	First Purchase	Buy something from Looter's shop	81.7	0	hook
+21_trinket	Hobby Collector	Collect a trinket	85.2	0	hook
+22_10trinkets	Experienced Collector	Collect 10 trinkets	67.8	0	hook
+23_32trinkets	Expert Collector	Collect 32 trinkets	49.4	0	hook
+24_spirit	Solo Spirit	Return a spirit	83.6	0	hook
+25_10spirits	Halfway There	Return 10 spirits	56.9	0	hook
+26_20spirits	Full Flock	Return 20 spirits	50.1	0	hook
+27_upgrade	In the Workshop	Upgrade a trinket	66.8	0	hook
+28_page	Once Upon a Time...	Collect a story page	93.1	0	hook
+29_witchsbargain	The First-Born Daughter	Collect all pages for "The Witch's Bargain"	47.4	0	hook
+30_dollmaker	The Tattered Doll	Collect all pages for "The Dollmaker's House"	47.9	0	hook
+31_lookouttower	Above the Kingdom	Collect all pages for "The Lookout Tower"	50.4	0	hook
+32_spa	Taking a Break	Visit the spa	63.3	0	hook
+33_soar	Flying High	Learn to soar	49.1	0	hook
+34_finalflock	Together at Last	Reunite the flock	47.8	1	hook
+35_vessel	Pyromaniac	Throw 100 flaming vessels	63.4	0	hook
+36_juggle	Bouncing Bottles	Juggle a flaming vessel 10 times without it breaking	33.5	0	hook
+37_32upgrades	Fully Stocked	Upgrade all of your trinkets to the maximum amount	38.1	0	hook
+38_100enemies	Warming Up	Kill 100 enemies	72.9	0	hook
+39_500enemies	On Fire	Kill 500 enemies	58.7	0	hook
+40_10slots	Ten Slots	Collect 10 trinket slots	77.6	0	hook
+41_50slots	Fifty Slots	Collect 50 trinket slots	58.0	0	hook
