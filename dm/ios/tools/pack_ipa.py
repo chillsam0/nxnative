@@ -110,7 +110,7 @@ class Zip:
         if keep: self.f.seek(keep)
         self.pos, self.cd, self.written = keep, [], 0   # written: the bytes this pack writes (entries, header patches, the central directory; main adds the index)
         self.stats = collections.Counter()
-        self._pool = None
+        self._pool: cf.ThreadPoolExecutor | None = None
 
     def w(self, b):
         self.f.write(b); self.pos += len(b); self.written += len(b)
