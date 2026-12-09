@@ -6,7 +6,7 @@
 #   Darwin compiler-rt       -> win/ios/compat_rt.c (__isPlatformVersionAtLeast via _availability_version_check)
 #   actool / sips / plutil   -> Pillow PNG icons (CFBundleIcons) + Python plistlib
 #   codesign --entitlements  -> win/macho_sign.py (ad-hoc Mach-O signature with XML + DER entitlements)
-#   make host_msl + dmhost   -> dm/gfx/tools/host_msl.py + dm/host/Makefile source rules (host, gfx, libvpx, dav1d, opus)
+#   make host_msl + dmhost   -> dm/gfx/tools/host_msl.py + dm/host/Makefile source rules (host, gfx, libvpx, dav1d, opus, spirv-cross)
 import concurrent.futures as cf, hashlib, json, os, plistlib, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
@@ -84,7 +84,7 @@ def _expand_make_list(expr, base_dir):
 
 # ---- dm/host/Makefile source rules, reproduced ----
 def host_sources(game_h_dir, msl_h_dir):
-    """Returns list of (source_path, extra_flags, extra_incs) matching dm/host/Makefile for iOS (host + gfx + libvpx + dav1d + opus)"""
+    """Returns list of (source_path, extra_flags, extra_incs) matching dm/host/Makefile for iOS (host + gfx + libvpx + dav1d + opus + spirv-cross)"""
     mk = (HOST / 'Makefile').read_text(encoding='utf-8')
     m_src = re.search(r'^SRC=(.+)$', mk, re.M)
     m_gfx = re.search(r'^GFX=(.+)$', mk, re.M)
@@ -109,9 +109,13 @@ def host_sources(game_h_dir, msl_h_dir):
     opus = DM / 'third_party/opus'
     opus_src = sorted(opus.rglob('*.c'), key=lambda p: p.as_posix())
 
+    spirv_cross = DM / 'third_party/spirv-cross'
+    spirv_cross_src = sorted(spirv_cross.glob('*.cpp'), key=lambda p: p.as_posix())
+
     host_incs = [
         DM / 'gfx/nvn/include', Path(msl_h_dir), DM / 'third_party/vulkan-headers/include',
         Path(game_h_dir), vpx, dav1d / 'include', opus / 'include', DM / 'third_party/stb_vorbis',
+        spirv_cross,
     ]
     host_files = []
     host_dirs = []
@@ -133,11 +137,14 @@ def host_sources(game_h_dir, msl_h_dir):
         '-fvisibility=hidden', '-DOPUS_BUILD', '-DUSE_ALLOCA', '-DHAVE_LRINTF', '-DHAVE_LRINT',
         '-DOPUS_ARM_MAY_HAVE_NEON_INTR', '-DOPUS_ARM_PRESUME_NEON_INTR', '-DOPUS_ARM_PRESUME_AARCH64_NEON_INTR',
     ]
+    spirv_cross_incs = [spirv_cross.resolve()]
+    spirv_cross_flags = ['-fvisibility=hidden']
 
     items = [(f, [], host_incs_resolved) for f in host_files]
     items += [(f.resolve(), [], vpx_incs) for f in vpx_src]
     items += [(f.resolve(), dav1d_flags, dav1d_incs) for f in dav1d_src]
     items += [(f.resolve(), opus_flags, opus_incs) for f in opus_src]
+    items += [(f.resolve(), spirv_cross_flags, spirv_cross_incs) for f in spirv_cross_src]
     return items, host_incs_resolved
 
 
@@ -160,23 +167,40 @@ def frameworks(sdk, files):
     return [n for n in out if (fw_dir / f'{n}.framework').is_dir()]
 
 
-def dep_newer(o):
+def dep_newer(o, mtime_cache=None):
     d = o.with_suffix('.d')
     if not d.exists(): return True
     mt = o.stat().st_mtime
     text = d.read_text(errors='replace').replace('\\\n', ' ')
     for dep in re.split(r'(?<!\\)\s+', text.split(':', 1)[-1]):
         dep = dep.replace('\\ ', ' ').strip()
-        if dep and os.path.exists(dep) and os.path.getmtime(dep) > mt: return True
+        if not dep: continue
+        if mtime_cache is not None:
+            dmt = mtime_cache.get(dep)
+            if dmt is None:
+                try: dmt = os.path.getmtime(dep)
+                except OSError: dmt = -1.0
+                mtime_cache[dep] = dmt
+            if dmt > mt: return True
+        elif os.path.exists(dep) and os.path.getmtime(dep) > mt:
+            return True
     return False
+
+
+_CLANG_SIG_CACHE = {}
+_COMPAT_RT_CACHE = {}
 
 
 def _clang_sig(clang, sdk):
     """Short stable identifier for the compiler + SDK pair (keys the shared cross-game object cache)."""
+    sdk_ver, sdk_build = tc.sdk_settings(sdk)
+    ck = (str(clang), str(sdk), sdk_ver, sdk_build)
+    if ck in _CLANG_SIG_CACHE: return _CLANG_SIG_CACHE[ck]
     r = subprocess.run([str(clang), '--version'], capture_output=True, text=True)
     ver = (r.stdout or '').splitlines()[0].strip() if r.returncode == 0 else str(clang)
-    sdk_ver, sdk_build = tc.sdk_settings(sdk)
-    return hashlib.sha256(f'{ver}\0{sdk}\0{sdk_ver}\0{sdk_build}'.encode('utf-8')).hexdigest()[:10]
+    sig = hashlib.sha256(f'{ver}\0{sdk}\0{sdk_ver}\0{sdk_build}'.encode('utf-8')).hexdigest()[:10]
+    _CLANG_SIG_CACHE[ck] = sig
+    return sig
 
 
 def _write_if_changed(path, text):
@@ -193,20 +217,23 @@ def _write_if_changed(path, text):
     return True
 
 
+_REPO_RES = REPO.resolve()
+
+
 def _is_shareable_item(f, incs, shared_exclude_dirs):
     """True if compiling f depends only on repository sources/headers (no per-game generated dir like Gen/profile)."""
     f_res = Path(f).resolve()
     try:
-        f_res.relative_to(REPO.resolve())
+        f_res.relative_to(_REPO_RES)
     except ValueError:
         return False
-    for ex in shared_exclude_dirs:
-        if ex is None: continue
-        ex_res = Path(ex).resolve()
+    ex_list = [Path(ex).resolve() for ex in shared_exclude_dirs if ex is not None]
+    if not ex_list: return True
+    for ex_res in ex_list:
         if f_res == ex_res or ex_res in f_res.parents:
             return False
         for inc in incs:
-            inc_res = Path(inc).resolve()
+            inc_res = inc if isinstance(inc, Path) and inc.is_absolute() else Path(inc).resolve()
             if inc_res == ex_res or ex_res in inc_res.parents:
                 return False
     return True
@@ -214,40 +241,50 @@ def _is_shareable_item(f, incs, shared_exclude_dirs):
 
 def compile_items(clang, sdk, items, obj_dir, extra_defs=(), shared_obj_dir=None, shared_exclude_dirs=()):
     target = f'arm64-apple-ios{tc.setting("ios_deployment", tc.IOS_DEPLOYMENT)}'
-    base = ['-target', target, '-isysroot', str(sdk), '-Os', '-mcpu=apple-m1', '-w', '-fno-common', '-DNS_BLOCK_ASSERTIONS=1', *extra_defs]
+    base = ['-target', target, '-isysroot', str(sdk), '-O2', '-mcpu=apple-m1', '-w', '-fno-common', '-DNS_BLOCK_ASSERTIONS=1', *extra_defs]
     obj_dir.mkdir(parents=True, exist_ok=True)
     csig = ''
     if shared_obj_dir is not None:
         shared_obj_dir = Path(shared_obj_dir)
         shared_obj_dir.mkdir(parents=True, exist_ok=True)
         csig = _clang_sig(clang, sdk)
+    ex_resolved = tuple(Path(ex).resolve() for ex in shared_exclude_dirs if ex is not None)
+    mtime_cache = {}
     jobs, objs = [], []
     reused_shared = 0
+    clang_p = Path(clang)
+    cand_xx = clang_p.with_name(clang_p.stem + '++' + clang_p.suffix)
+    clangxx = cand_xx if cand_xx.exists() else (tc.llvm_tool('clang++') or clang_p)
+    cxx_driver = [str(clangxx)] if clangxx != clang_p else [str(clang_p), '--driver-mode=g++']
     main_c = (HOST / 'main.c').resolve()
     for f, extra_flags, incs in items:
         inc_flags = [f'-I{i}' for i in incs]
+        compiler = [str(clang)]
         if f == main_c: flags = base + extra_flags + ['-std=gnu11', '-Dmain=dm_main'] + inc_flags
         elif f.suffix == '.c': flags = base + extra_flags + ['-std=gnu11'] + inc_flags
         elif f.suffix == '.m': flags = base + extra_flags + ['-std=gnu11', '-fobjc-arc'] + inc_flags
+        elif f.suffix in ('.cpp', '.cc', '.cxx'):
+            compiler = cxx_driver
+            flags = base + extra_flags + ['-std=c++17'] + inc_flags
         elif f.suffix == '.S': flags = base + extra_flags + inc_flags
         else: continue
-        use_shared = shared_obj_dir is not None and _is_shareable_item(f, incs, shared_exclude_dirs)
+        use_shared = shared_obj_dir is not None and _is_shareable_item(f, incs, ex_resolved)
         key_src = (csig + '\0' if use_shared else '') + str(f) + '\0' + '\0'.join(flags)
         key = hashlib.sha256(key_src.encode()).hexdigest()[:12]
         out_dir = shared_obj_dir if use_shared else obj_dir
         o = out_dir / f'{f.stem}-{key}.o'
         objs.append(o)
-        if o.exists() and o.stat().st_mtime >= f.stat().st_mtime and not dep_newer(o):
+        if o.exists() and o.stat().st_mtime >= f.stat().st_mtime and not dep_newer(o, mtime_cache):
             if use_shared: reused_shared += 1
             continue
-        jobs.append((f, o, flags))
+        jobs.append((compiler, f, o, flags))
     extra_msg = f', {reused_shared} from shared cache' if reused_shared else ''
     t(f'compile: {len(jobs)} of {len(objs)} files{extra_msg} (clang {target})')
     def one(j):
-        f, o, flags = j
+        compiler, f, o, flags = j
         d = o.with_suffix('.d')
         tmp_o = f'{o}.{os.getpid()}.tmp'
-        r = subprocess.run([str(clang), *flags, '-MMD', '-MF', str(d), '-c', str(f), '-o', tmp_o], capture_output=True, text=True)
+        r = subprocess.run([*compiler, *flags, '-MMD', '-MF', str(d), '-c', str(f), '-o', tmp_o], capture_output=True, text=True)
         if r.returncode == 0: os.replace(tmp_o, o)
         else:
             try: os.remove(tmp_o)
@@ -266,10 +303,13 @@ def compile_items(clang, sdk, items, obj_dir, extra_defs=(), shared_obj_dir=None
 
 
 def compat_rt_needed(clang):
+    ck = str(clang)
+    if ck in _COMPAT_RT_CACHE: return _COMPAT_RT_CACHE[ck]
     r = subprocess.run([str(clang), '-print-resource-dir'], capture_output=True, text=True)
     res = Path(r.stdout.strip()) if r.returncode == 0 else None
-    if res and list(res.glob('lib/darwin/libclang_rt.ios.a')): return None
-    return WIN / 'build' / 'compat_rt.o'
+    out = None if (res and list(res.glob('lib/darwin/libclang_rt.ios.a'))) else (WIN / 'build' / 'compat_rt.o')
+    _COMPAT_RT_CACHE[ck] = out
+    return out
 
 
 def link(clang, sdk, objs, fws, embed_flags, out, sign_adhoc=True):
@@ -283,7 +323,7 @@ def link(clang, sdk, objs, fws, embed_flags, out, sign_adhoc=True):
             str(clang), '-target', target, '-isysroot', str(sdk), '-fuse-ld=lld', '-fobjc-arc',
             *(['-Wl,-adhoc_codesign'] if sign_adhoc else []),
             '-o', str(out), '-Xlinker', '-filelist', '-Xlinker', str(fl),
-            '-Wl,-rpath,@executable_path/Frameworks', '-lobjc', '-lz',
+            '-Wl,-rpath,@executable_path/Frameworks', '-lobjc', '-lz', '-lc++',
             *[x for f in fws for x in ('-framework', f)], *embed_flags,
         ]
         if rt: args.append(str(rt))
@@ -369,16 +409,79 @@ ICONS = [
 ]
 
 
+def _link_or_copy(src, dst):
+    try: os.link(src, dst)
+    except OSError: shutil.copy2(src, dst)
+
+
 def make_icons(src, app):
+    src = Path(src)
+    try:
+        st = src.stat()
+        key = hashlib.sha256(f'{src.resolve()}\0{st.st_size}\0{st.st_mtime_ns}'.encode('utf-8')).hexdigest()[:16]
+        cdir = WIN / 'build/icons' / key
+        if all((cdir / name).is_file() for name, _ in ICONS):
+            for name, _ in ICONS: _link_or_copy(cdir / name, app / name)
+            t(f'app icon (cached): {src}')
+            return True
+    except OSError:
+        cdir = None
     try: from PIL import Image
     except ImportError: t('no app icon: Pillow is not installed (pip install pillow); the home-screen icon stays blank'); return False
     try:
         im = Image.open(src).convert('RGB')
     except Exception as e:
         die(f'the icon {src} is not an image Pillow can read ({e}): give a JPEG or PNG')
-    for name, px in ICONS: im.resize((px, px), Image.LANCZOS).save(app / name, 'PNG')
+    if cdir is not None:
+        cdir.mkdir(parents=True, exist_ok=True)
+        for name, px in ICONS:
+            dst = cdir / name
+            im.resize((px, px), Image.LANCZOS).save(dst, 'PNG')
+            _link_or_copy(dst, app / name)
+    else:
+        for name, px in ICONS: im.resize((px, px), Image.LANCZOS).save(app / name, 'PNG')
     t(f'app icon: {src}')
     return True
+
+
+def build_shared_fonts_cached(dst_dir, font, lfont):
+    """Build or reuse the 6 game-independent shared TTFs from win/build/fonts/<hash>/."""
+    import make_shared_fonts
+    names = [fn for _, fn, _ in make_shared_fonts.TYPES] + [make_shared_fonts.EXT]
+    h = hashlib.sha256()
+    for p in (Path(font), Path(lfont), DM / 'tools/make_shared_fonts.py', DM / 'tools/make_ext_font.py'):
+        try:
+            st = p.stat()
+            h.update(f'{p.resolve()}\0{st.st_size}\0{st.st_mtime_ns}\0'.encode('utf-8'))
+        except OSError:
+            h.update(f'{p}\0missing\0'.encode('utf-8'))
+    try:
+        import fontTools
+        h.update(getattr(fontTools, '__version__', '').encode('utf-8'))
+    except ImportError:
+        pass
+    cdir = WIN / 'build/fonts' / h.hexdigest()[:16]
+    dst = Path(dst_dir)
+    dst.mkdir(parents=True, exist_ok=True)
+    if all((cdir / n).is_file() for n in names):
+        for n in names: _link_or_copy(cdir / n, dst / n)
+        return True
+    tmp = cdir.with_name(cdir.name + f'.{os.getpid()}.tmp')
+    if tmp.exists(): shutil.rmtree(tmp, ignore_errors=True)
+    make_shared_fonts.build(str(tmp), str(font), str(lfont))
+    cdir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if not cdir.exists(): os.replace(tmp, cdir)
+        else: shutil.rmtree(tmp, ignore_errors=True)
+    except OSError:
+        shutil.rmtree(tmp, ignore_errors=True)
+        for n in names:
+            if (cdir / n).is_file(): _link_or_copy(cdir / n, dst / n)
+        if all((dst / n).is_file() for n in names): return True
+        make_shared_fonts.build(str(dst), str(font), str(lfont))
+        return False
+    for n in names: _link_or_copy(cdir / n, dst / n)
+    return False
 
 
 def git_commit():
@@ -447,6 +550,38 @@ def check_program(gm, v, game_id, patched, romfs, msl_ios, gfx, capture=False):
     return prof, mods, gfx, msldir
 
 
+def apply_launcher_defaults(path, spec):
+    """Apply build-time default overrides (KEY=VALUE,...) to generated launcher.json without locking rows in env.txt."""
+    pairs = [p.strip() for p in (spec or '').split(',') if p.strip()]
+    if not pairs: return
+    doc = json.loads(Path(path).read_text(encoding='utf-8'))
+    by_env = {s['env']: s for s in doc.get('settings', []) if isinstance(s, dict) and 'env' in s}
+    applied = []
+    for pair in pairs:
+        if '=' not in pair: die(f'NXW_LAUNCHER_DEFAULTS: expected KEY=VALUE, got {pair!r}')
+        k, v = (x.strip() for x in pair.split('=', 1))
+        s = by_env.get(k)
+        if not s: die(f'NXW_LAUNCHER_DEFAULTS: {k} is not a setting offered by this game\'s launcher.json')
+        kind = s.get('kind')
+        if kind == 'choice':
+            opts = [o[0] for o in s.get('options', [])]
+            if v not in opts: die(f'NXW_LAUNCHER_DEFAULTS: {k}={v!r} not in {opts}')
+        elif kind == 'toggle':
+            on_v, off_v = s.get('on', '1'), s.get('off', '0')
+            if v not in (on_v, off_v): die(f'NXW_LAUNCHER_DEFAULTS: {k}={v!r} must be {on_v!r} or {off_v!r}')
+        elif kind == 'range':
+            try: fv = float(v)
+            except ValueError: die(f'NXW_LAUNCHER_DEFAULTS: {k}={v!r} is not a number')
+            lo, hi = float(s['min']), float(s['max'])
+            if not (lo <= fv <= hi): die(f'NXW_LAUNCHER_DEFAULTS: {k}={v!r} outside [{lo}, {hi}]')
+        else:
+            die(f'NXW_LAUNCHER_DEFAULTS: unsupported kind {kind!r} for {k}')
+        s['default'] = v
+        applied.append(f'{k}={v}')
+    Path(path).write_text(json.dumps(doc, indent=1, ensure_ascii=False) + '\n', encoding='utf-8')
+    t('launcher defaults: ' + ', '.join(applied))
+
+
 def copy_program_tables(game_id, prof, patched, vnacp, gfx, td, env, capture=False, extra_patched=()):
     gd = prof.dir
     td.mkdir(parents=True, exist_ok=True)
@@ -467,7 +602,15 @@ def copy_program_tables(game_id, prof, patched, vnacp, gfx, td, env, capture=Fal
     if (gd / 'pso_manifest.tsv.gz').exists(): shutil.copy2(gd / 'pso_manifest.tsv.gz', td)
     elif (gd / 'pso_manifest.tsv').exists(): shutil.copy2(gd / 'pso_manifest.tsv', td)
     else: t('no pso_manifest.tsv(.gz): no bundled prewarm seed list')
+    repo_gd = DM / 'games' / game_id
+    ach_tsv = gd / 'achievements.tsv' if (gd / 'achievements.tsv').exists() else repo_gd / 'achievements.tsv'
+    ach_icons = gd / 'achievements_icons' if (gd / 'achievements_icons').is_dir() else repo_gd / 'achievements_icons'
+    if ach_tsv.exists(): shutil.copy2(ach_tsv, td)
+    if ach_icons.is_dir():
+        shutil.copytree(ach_icons, td / 'achievements_icons', dirs_exist_ok=True)
     t('launcher: ' + py(DM / 'games/settings.py', game_id, patched, vnacp, td / 'launcher.json', *extra_patched, env=dict(env, GFXAPI=gfx)))
+    if env.get('NXW_LAUNCHER_DEFAULTS'):
+        apply_launcher_defaults(td / 'launcher.json', env['NXW_LAUNCHER_DEFAULTS'])
     if vnacp and Path(vnacp).is_file(): shutil.copy2(vnacp, td / 'control.nacp')
     else: t(f'[RED] no control data at {vnacp}: fs::GetCacheStorageMax fails in the app')
 
@@ -512,9 +655,9 @@ def main():
     if not nacp.exists(): nacp = romfs0.parent / 'control.nacp'
     vnacp0 = Path(env['CONTROL']) if env.get('CONTROL') else (romfs0.parent / 'control.nacp')
     if not vnacp0.exists(): vnacp0 = w / 'data/v0/control.nacp'
-    name = env.get('DM_DISPLAY_NAME') or (py(DM / 'tools/nacp.py', nacp) if nacp.exists() else prof0.get('name'))
-    r = subprocess.run([sys.executable, str(DM / 'tools/nacp.py'), '--version', str(vnacp0)], capture_output=True, text=True) if vnacp0.exists() else None
-    version = env.get('DM_APP_VERSION') or (r.stdout.strip() if r and r.returncode == 0 and r.stdout.strip() else '1.0')
+    import nacp as nacp_mod
+    name = env.get('DM_DISPLAY_NAME') or (nacp_mod.name(nacp) if nacp.exists() else prof0.get('name'))
+    version = env.get('DM_APP_VERSION') or ((nacp_mod.version(vnacp0) if vnacp0.exists() else '') or '1.0')
     bundle_id = env.get('DM_BUNDLE_ID') or f'org.nxnative.{game.lower()}'
     prefix = env.get('NXW_BUNDLE_PREFIX')
     if prefix and bundle_id.startswith('org.nxnative.'): bundle_id = prefix.rstrip('.') + bundle_id[len('org.nxnative'):]
@@ -584,7 +727,18 @@ def main():
         embed_flags = py(IOS / 'tools/gen_embed.py', *jargs, patched0, es, *mods0).split()
         es_text = es.read_text(encoding='utf-8')
     es_fixed = re.sub(r'\.incbin "([^"]*)"', lambda m: '.incbin "' + m.group(1).replace('\\', '/') + '"', es_text)
-    es.write_text(es_fixed, encoding='utf-8')   # always touch so clang re-assembles updated .incbin binaries
+    inc_sig = []
+    for inc_p in re.findall(r'\.incbin "([^"]*)"', es_fixed):
+        try:
+            ist = os.stat(inc_p)
+            inc_sig.append(f'{inc_p}\t{ist.st_size}\t{ist.st_mtime_ns}')
+        except OSError:
+            inc_sig.append(f'{inc_p}\tmissing')
+    es_stamp = gen / 'embed.S.stamp'
+    es_sig = hashlib.sha256((es_fixed + '\n' + '\n'.join(inc_sig)).encode('utf-8')).hexdigest()
+    if not (es.is_file() and es_stamp.is_file() and es_stamp.read_text(encoding='utf-8').strip() == es_sig):
+        es.write_text(es_fixed, encoding='utf-8')
+        es_stamp.write_text(es_sig + '\n', encoding='utf-8')
 
     dmres = app / 'dm'
     dmres.mkdir()
@@ -659,12 +813,11 @@ def main():
         shutil.copy2(vdir / 'env.txt', dst_var / 'env.txt')
         shutil.copytree(vdir / 'romfs', dst_var / 'romfs', dirs_exist_ok=True)
 
-    # Shared fonts (make_shared_fonts.py: all 6 Switch shared font stand-ins)
+    # Shared fonts (make_shared_fonts.py: all 6 Switch shared font stand-ins, cached across builds)
     font = tc.std_font() or die('no standard font: set STD_FONT to a TTF with broad Unicode coverage')
     lfont = tc.letter_font() or die('no bold TTF for the button icons: set LETTER_FONT')
-    import make_shared_fonts
-    make_shared_fonts.build(str(dmres / 'font'), str(font), str(lfont))
-    t(f'shared fonts: {font} + {lfont}')
+    cached_fonts = build_shared_fonts_cached(dmres / 'font', font, lfont)
+    t(f'shared fonts{" (cached)" if cached_fonts else ""}: {font} + {lfont}')
 
     # Compile and link the iOS executable
     items, host_incs = host_sources(gen / 'profile', msl_h_dir)
@@ -679,10 +832,15 @@ def main():
     rt = compat_rt_needed(clang)
     if rt:
         rt.parent.mkdir(parents=True, exist_ok=True)
-        r = subprocess.run([str(clang), '-target', f'arm64-apple-ios{tc.setting("ios_deployment", tc.IOS_DEPLOYMENT)}',
-                            '-isysroot', str(sdk), '-Os', '-mcpu=apple-m1', '-c', str(WIN / 'ios/compat_rt.c'), '-o', str(rt)],
-                           capture_output=True, text=True)
-        if r.returncode: print(r.stderr, file=sys.stderr); die('compat_rt.c failed to compile')
+        rt_src = WIN / 'ios/compat_rt.c'
+        rt_sig = _clang_sig(clang, sdk) + '\0' + tc.setting('ios_deployment', tc.IOS_DEPLOYMENT)
+        rt_stamp = rt.with_suffix('.sig')
+        if not (rt.is_file() and rt.stat().st_mtime >= rt_src.stat().st_mtime and rt_stamp.is_file() and rt_stamp.read_text(encoding='utf-8').strip() == rt_sig):
+            r = subprocess.run([str(clang), '-target', f'arm64-apple-ios{tc.setting("ios_deployment", tc.IOS_DEPLOYMENT)}',
+                                '-isysroot', str(sdk), '-O2', '-mcpu=apple-m1', '-c', str(rt_src), '-o', str(rt)],
+                               capture_output=True, text=True)
+            if r.returncode: print(r.stderr, file=sys.stderr); die('compat_rt.c failed to compile')
+            rt_stamp.write_text(rt_sig + '\n', encoding='utf-8')
 
     want_ent = env.get('DM_ENTITLEMENTS', 'default') != '' and env.get('NXW_ENTITLEMENTS', '1') != '0'
     shared_obj = None if env.get('NXW_SHARED_OBJ') == '0' else (WIN / 'build/obj')

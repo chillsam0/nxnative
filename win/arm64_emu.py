@@ -17,9 +17,35 @@ def up(n, a=PAGE): return (n + a - 1) & ~(a - 1)
 
 STOP = 0xFFFF_0000          # return address of every call: emulation ends there
 TRAP_BASE = 0xFFFE_0000     # one 4-byte slot (a ret) per trapped import
+STUB_BASE = 0xFFFD_0000     # native ARM64 libc stubs (JITted directly by Unicorn with zero Python hook traps)
 STACK_TOP, STACK_SIZE = 0x7F00_0000_0000, 32 << 20
 HEAP_BASE = 0x6000_0000_0000
 TLS_BASE = 0x5F00_0000_0000
+
+# Native ARM64 stubs for hot memory ops (8-byte bulk loops + 1-byte tails, overlap-safe memmove/memcpy)
+_STUB_MEMCPY = struct.pack('<' + 'I' * 31,
+    0xB40003C2, 0xEB01001F, 0x54000380, 0xAA0003E3, 0x540001A8,
+    0xF100205F, 0x540000A3, 0xF8408424, 0xF8008464, 0xD1002042, 0x17FFFFFB,
+    0xB4000262, 0x38401424, 0x38001464, 0xF1000442, 0x54FFFFA1, 0xD65F03C0,
+    0x8B020063, 0x8B020021, 0xF100205F, 0x540000A3, 0xF85F8C24, 0xF81F8C64,
+    0xD1002042, 0x17FFFFFB, 0xB40000A2, 0x385FFC24, 0x381FFC64, 0xF1000442, 0x54FFFFA1, 0xD65F03C0,
+)
+_STUB_MEMSET = struct.pack('<' + 'I' * 17,
+    0xB4000202, 0xAA0003E3, 0x92401C24, 0xAA042084, 0xAA044084, 0xAA048084,
+    0xF100205F, 0x54000083, 0xF8008464, 0xD1002042, 0x17FFFFFC,
+    0xB40000A2, 0x38001464, 0xF1000442, 0x54FFFFC1, 0xD65F03C0, 0xD65F03C0,
+)
+_STUB_MEMCMP = struct.pack('<' + 'I' * 22,
+    0xB4000242, 0xF100205F, 0x54000123, 0xF9400003, 0xF9400024, 0xEB04007F, 0x540000C1,
+    0x91002000, 0x91002021, 0xD1002042, 0x17FFFFF7,
+    0xB40000E2, 0x38401403, 0x38401424, 0xEB040063, 0x540000A1, 0xF1000442, 0x54FFFF61,
+    0xD2800000, 0xD65F03C0, 0xAA0303E0, 0xD65F03C0,
+)
+_NATIVE_STUBS = {
+    'memcpy': 0x000, 'memmove': 0x000, '__memcpy_chk': 0x000, '__memmove_chk': 0x000,
+    'memset': 0x100, '__memset_chk': 0x100,
+    'memcmp': 0x200, 'bcmp': 0x200,
+}
 
 
 class EmuError(RuntimeError): pass
@@ -94,6 +120,10 @@ class Machine:
             uc.mem_map(base, up(len(m.img), 0x10000), UC_PROT_ALL)
             base = up(base + len(m.img) + 0x100000, 0x200000)
         self.traps, self.trap_names = {}, []
+        uc.mem_map(STUB_BASE, 0x1000, UC_PROT_ALL)
+        uc.mem_write(STUB_BASE + 0x000, _STUB_MEMCPY)
+        uc.mem_write(STUB_BASE + 0x100, _STUB_MEMSET)
+        uc.mem_write(STUB_BASE + 0x200, _STUB_MEMCMP)
         uc.mem_map(TRAP_BASE, 0x10000, UC_PROT_ALL); uc.mem_map(STOP & ~0xffff, 0x10000, UC_PROT_ALL) if (STOP & ~0xffff) != TRAP_BASE else None
         uc.mem_write(TRAP_BASE, b'\xc0\x03\x5f\xd6' * (0x10000 // 4))   # ret
         exports = {}
@@ -105,6 +135,7 @@ class Machine:
                 elif typ in (257, 1025, 1026):                                        # ABS64, GLOB_DAT, JUMP_SLOT
                     n, v, sh = m.syms[si]
                     if sh: val = m.base + v + (add if typ == 257 else 0)
+                    elif n in _NATIVE_STUBS: val = STUB_BASE + _NATIVE_STUBS[n]
                     elif n in self.TRAPS: val = self.trap(n)
                     elif n in exports: val = exports[n] + (add if typ == 257 else 0)
                     else: val = self.trap(n)                                           # unknown import: stops the call if it is ever reached

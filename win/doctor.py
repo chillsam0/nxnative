@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Checks the Windows toolchain the nxnative Windows port needs and says how to get what is missing. Exit code 0 = everything a build needs is there.
 # Usage: win/doctor.py [--json]
-import importlib, importlib.util, json, os, subprocess, sys
+import concurrent.futures as cf, importlib, importlib.util, json, os, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import toolchain as tc
@@ -28,24 +28,38 @@ def checks():
         ('PIL', 'pillow', False, 'app icon resizing'),
         ('unicorn', 'unicorn', False, 'ARM64 Oodle/LZ5/GLSLC emulation (Unreal, Trinity, Bayonetta 3, etc.)'),
     ):
-        try: importlib.import_module(m); ok = True
-        except ImportError: ok = False
+        ok = _spec_ok(m)
         how = f'python -m pip install {pip}' + (f' ({note})' if note else '')
         add(f'python module {m}', ok, '', how, required=req)
     zs = any(_spec_ok(m) for m in ('compression.zstd', 'backports.zstd'))
     add('python zstd (compression.zstd / backports.zstd)', zs, '', 'python -m pip install backports.zstd (Python before 3.14)')
 
     dn = tc.dotnet()
-    rc, txt = run([dn, '--list-sdks']) if dn else (1, 'dotnet not found')
-    add('.NET SDK 10', dn and any(l.startswith('10.') for l in txt.splitlines()), txt.splitlines()[-1] if txt else '', 'https://dotnet.microsoft.com/download/dotnet/10.0 (SDK, x64)')
+    clang = tc.llvm_tool('clang')
+    m_ios, ml_ios = tc.metal_tool('iphoneos', 'metal'), tc.metal_tool('iphoneos', 'metallib')
+    m_mac, ml_mac = tc.metal_tool('macosx', 'metal'), tc.metal_tool('macosx', 'metallib')
+
+    # Run independent external version probes concurrently
+    futs = {}
+    with cf.ThreadPoolExecutor(max_workers=4) as ex:
+        if dn: futs['dotnet'] = ex.submit(run, [dn, '--list-sdks'])
+        if clang: futs['clang'] = ex.submit(run, [clang, '--version'])
+        if m_ios: futs['iphoneos'] = ex.submit(run, tc.cmd(m_ios) + ['--version'])
+        if m_mac:
+            if m_mac == m_ios: futs['macosx'] = futs['iphoneos']
+            else: futs['macosx'] = ex.submit(run, tc.cmd(m_mac) + ['--version'])
+        rc_dn, txt_dn = futs['dotnet'].result() if 'dotnet' in futs else (1, 'dotnet not found')
+        rc_cl, txt_cl = futs['clang'].result() if 'clang' in futs else (1, '')
+        rc_ios, txt_ios = futs['iphoneos'].result() if 'iphoneos' in futs else (1, '')
+        rc_mac, txt_mac = futs['macosx'].result() if 'macosx' in futs else (1, '')
+
+    add('.NET SDK 10', dn and any(l.startswith('10.') for l in txt_dn.splitlines()), txt_dn.splitlines()[-1] if txt_dn else '', 'https://dotnet.microsoft.com/download/dotnet/10.0 (SDK, x64)')
     xl = tc.xlate_exe()
     add('shader translator (dmsh_xlate)', xl.exists(), str(xl), 'dotnet build dm/gfx/tools/dmsh_xlate -c Release -p:PublishAot=false -o win/build/tools/dmsh_xlate')
     nx = tc.nx_extract_exe()
     add('package extractor (nx_extract)', nx.exists(), str(nx), 'dotnet build dm/tools/nx_extract -c Release -p:PublishAot=false -o win/build/tools/nx_extract')
 
-    clang = tc.llvm_tool('clang')
-    rc, txt = run([clang, '--version']) if clang else (1, '')
-    add('LLVM clang (20+)', clang and rc == 0, (txt.splitlines() or [''])[0], 'https://github.com/llvm/llvm-project/releases (LLVM-*-win64.exe), or set "llvm" in win/toolchain.json')
+    add('LLVM clang (20+)', clang and rc_cl == 0, (txt_cl.splitlines() or [''])[0], 'https://github.com/llvm/llvm-project/releases (LLVM-*-win64.exe), or set "llvm" in win/toolchain.json')
     lld = tc.llvm_tool('ld64.lld')
     add('ld64.lld (LLVM Mach-O linker)', lld, str(lld or ''), 'ships with LLVM for Windows (bin/ld64.lld.exe)')
 
@@ -54,9 +68,7 @@ def checks():
     add('iPhoneOS SDK 26+', sdk and ver.split('.')[0].isdigit() and int(ver.split('.')[0]) >= 26, f'{sdk} {ver} {build}' if sdk else 'not found',
         'python win/sdk/extract_xip.py <Xcode_26.xip> (Xcode from developer.apple.com/download, free Apple ID), or copy iPhoneOS.sdk from a Mac; then set "ios_sdk"')
 
-    for sdkname in ('iphoneos', 'macosx'):
-        m = tc.metal_tool(sdkname, 'metal'); ml = tc.metal_tool(sdkname, 'metallib')
-        rc, txt = run(tc.cmd(m) + ['--version']) if m else (1, '')   # through Wine off Windows
+    for sdkname, m, ml, rc, txt in (('iphoneos', m_ios, ml_ios, rc_ios, txt_ios), ('macosx', m_mac, ml_mac, rc_mac, txt_mac)):
         add(f'Metal compiler ({sdkname})', m and ml and rc == 0, (txt.splitlines() or [str(m or 'not found')])[0],
             'Metal Developer Tools for Windows: developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows (Apple ID), or set "metal_tools"')
 

@@ -6,7 +6,7 @@
 # The decoder is found as the host finds it: main's LZ5_decompress_safe export (DRAGON QUEST XI S), else the one function that takes the address of the string "OodleLZ_Decompress"
 # (Octopath Traveler 0, Pokémon Legends: Z-A), else Oodle's streaming decoder between the two functions that reference "oodlelzcompressors.cpp" (Bayonetta 3).
 # Usage (as the host): oodle_emu.py <rewritten modules folder> — the original modules are read from the extraction beside it (<work>/extract/<version>/ExeFS), or NXW_EXEFS
-import os, struct, sys
+import bisect, concurrent.futures as cf, os, re, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import arm64_emu as E
@@ -46,16 +46,12 @@ def eh_table(m):
     return sorted(starts)
 
 def func_start(starts, off):
-    best = 0
-    for s in starts:
-        if s <= off: best = s
-        else: break
-    return best
+    i = bisect.bisect_right(starts, off)
+    return starts[i - 1] if i else 0
 
 def func_next(starts, off, text_end):
-    for s in starts:
-        if s > off: return s
-    return text_end
+    i = bisect.bisect_right(starts, off)
+    return starts[i] if i < len(starts) else text_end
 
 def str_fns(m, starts, needle, whole):
     b = m.img; ro, re_ = m.ro_off, m.data_off; nb = needle.encode()
@@ -69,22 +65,38 @@ def str_fns(m, starts, needle, whole):
         p += len(nb)
     if not strs: return []
     want, fns = set(strs), []
-    te = m.text_end
-    words = memoryview(b)[:te - te % 4].cast('I')
-    for i in range(len(words)):
-        w = words[i]
-        if (w & 0x9F000000) != 0x90000000: continue
-        imm = ((w >> 29) & 3) | (((w >> 5) & 0x7FFFF) << 2)
-        if imm & (1 << 20): imm -= 1 << 21
-        page = ((i * 4) & ~0xFFF) + (imm << 12)
-        for k in range(1, 8):
-            if i + k >= len(words): break
-            w2 = words[i + k]
-            if (w2 & 0xFF800000) != 0x91000000 or ((w2 >> 5) & 31) != (w & 31): continue
-            if page + ((w2 >> 10) & 0xFFF) in want:
-                f = func_start(starts, (i + k) * 4)
-                if f not in fns: fns.append(f)
-            break
+    te = m.text_end - (m.text_end % 4)
+    # Fast C-speed regex for ADD xD, xN, #(s & 0xfff) instead of scanning 25M instructions in Python
+    words = memoryview(b)[:te].cast('I')
+    los = sorted({s & 0xFFF for s in want})
+    # For ADD (64-bit, sh=0): byte3=0x91, byte2=(lo>>6)&0x3f, byte1 high 6 bits=(lo&0x3f)<<2
+    alts = []
+    for lo in los:
+        b1_hi = (lo & 0x3F) << 2
+        b2 = (lo >> 6) & 0x3F
+        b1_cls = re.escape(bytes(range(b1_hi, b1_hi + 4)))
+        alts.append(rb'.[' + b1_cls + rb']' + re.escape(bytes([b2, 0x91])))
+    pat = re.compile(b'(?:' + b'|'.join(alts) + b')', re.DOTALL)
+    text_mv = memoryview(b)[:te]
+    for mt in pat.finditer(text_mv):
+        pos = mt.start()
+        if pos & 3: continue
+        idx = pos >> 2
+        w2 = words[idx]
+        if (w2 & 0xFF800000) != 0x91000000: continue
+        rn = (w2 >> 5) & 31
+        lo = (w2 >> 10) & 0xFFF
+        # Look back up to 7 instructions for matching ADRP xRn, #page
+        for k in range(1, min(8, idx + 1)):
+            w = words[idx - k]
+            if (w & 0x9F000000) == 0x90000000 and (w & 31) == rn:
+                imm = ((w >> 29) & 3) | (((w >> 5) & 0x7FFFF) << 2)
+                if imm & (1 << 20): imm -= 1 << 21
+                page = (((idx - k) * 4) & ~0xFFF) + (imm << 12)
+                if page + lo in want:
+                    f = func_start(starts, pos)
+                    if f not in fns: fns.append(f)
+                break
     return sorted(fns)
 
 
@@ -188,31 +200,77 @@ def serve(dec):
     return 1 if bad else 0
 
 
-def job(dec, path):
+_W_DEC = None
+
+
+def _init_job_worker(patched):
+    global _W_DEC
+    _W_DEC = Decoder(patched)
+
+
+def _decode_chunk(records):
+    dec = _W_DEC
+    out = []
+    for k, comp, rl in records:
+        try: r = dec.run(comp, rl)
+        except E.EmuError as e: r = ('err', str(e))
+        out.append((k, rl, len(comp), r))
+    return out
+
+
+def job(dec, path, patched=None):
     log(f'DM_OODLE_JOB: {dec.kind} at main+{dec.off:#x} (emulated ARM64, win/oodle_emu.py)')
-    with open(path, 'rb') as f, open(path + '.out', 'wb') as out:
+    with open(path, 'rb') as f:
         magic, n = struct.unpack('<II', f.read(8))
         if magic != 0x4a4f4d44: die(f'DM_OODLE_JOB: {path} is not a job file')
-        out.write(struct.pack('<II', 0x524f4d44, n))
-        bad = total = 0
-        for k in range(n):
-            cl, rl = struct.unpack('<II', f.read(8)); comp = f.read(cl)
-            if len(comp) != cl: die(f'DM_OODLE_JOB: record {k} ends early')
-            try: r = dec.run(comp, rl)
-            except E.EmuError as e: r = None; log(f'[RED] DM_OODLE_JOB: record {k}: {e}')
-            if r is None:
-                bad += 1
-                if bad <= 8: log(f'[RED] DM_OODLE_JOB: record {k} ({cl} → {rl} bytes) failed')
-                out.write(struct.pack('<I', 0))
-            else: out.write(struct.pack('<I', rl)); out.write(r); total += rl
-            if k and k % 2000 == 0: log(f'DM_OODLE_JOB: {k} / {n} records')
+        workers = min(os.cpu_count() or 1, 8) if (patched and n >= 64) else 1
+        if workers > 1:
+            recs = []
+            for k in range(n):
+                cl, rl = struct.unpack('<II', f.read(8)); comp = f.read(cl)
+                if len(comp) != cl: die(f'DM_OODLE_JOB: record {k} ends early')
+                recs.append((k, comp, rl))
+            chunk_sz = max(16, (n + workers * 4 - 1) // (workers * 4))
+            chunks = [recs[i:i + chunk_sz] for i in range(0, n, chunk_sz)]
+            bad = total = done = 0
+            with open(path + '.out', 'wb', buffering=4 << 20) as out:
+                out.write(struct.pack('<II', 0x524f4d44, n))
+                with cf.ProcessPoolExecutor(max_workers=workers, initializer=_init_job_worker, initargs=(patched,)) as ex:
+                    for res_chunk in ex.map(_decode_chunk, chunks):
+                        for k, rl, cl, r in res_chunk:
+                            if isinstance(r, tuple) and r[0] == 'err':
+                                log(f'[RED] DM_OODLE_JOB: record {k}: {r[1]}'); r = None
+                            if r is None:
+                                bad += 1
+                                if bad <= 8: log(f'[RED] DM_OODLE_JOB: record {k} ({cl} → {rl} bytes) failed')
+                                out.write(struct.pack('<I', 0))
+                            else:
+                                out.write(struct.pack('<I', rl)); out.write(r); total += rl
+                            done += 1
+                            if done % 2000 == 0: log(f'DM_OODLE_JOB: {done} / {n} records')
+            log(f'DM_OODLE_JOB: {n - bad} records decoded with the game\'s {dec.kind} ({bad} failed, {total / 1048576:.1f} MB out, {workers} workers) → {path}.out')
+            return 1 if bad else 0
+        with open(path + '.out', 'wb', buffering=4 << 20) as out:
+            out.write(struct.pack('<II', 0x524f4d44, n))
+            bad = total = 0
+            for k in range(n):
+                cl, rl = struct.unpack('<II', f.read(8)); comp = f.read(cl)
+                if len(comp) != cl: die(f'DM_OODLE_JOB: record {k} ends early')
+                try: r = dec.run(comp, rl)
+                except E.EmuError as e: r = None; log(f'[RED] DM_OODLE_JOB: record {k}: {e}')
+                if r is None:
+                    bad += 1
+                    if bad <= 8: log(f'[RED] DM_OODLE_JOB: record {k} ({cl} → {rl} bytes) failed')
+                    out.write(struct.pack('<I', 0))
+                else: out.write(struct.pack('<I', rl)); out.write(r); total += rl
+                if k and k % 2000 == 0: log(f'DM_OODLE_JOB: {k} / {n} records')
     log(f'DM_OODLE_JOB: {n - bad} records decoded with the game\'s {dec.kind} ({bad} failed, {total / 1048576:.1f} MB out) → {path}.out')
     return 1 if bad else 0
 
 
 def main():
     if len(sys.argv) < 2: die('usage: oodle_emu.py <rewritten modules folder>   (DM_OODLE_SERVE=1 or DM_OODLE_JOB=<file>)')
-    if os.environ.get('DM_OODLE_JOB'): sys.exit(job(Decoder(sys.argv[1]), os.environ['DM_OODLE_JOB']))
+    if os.environ.get('DM_OODLE_JOB'): sys.exit(job(Decoder(sys.argv[1]), os.environ['DM_OODLE_JOB'], patched=sys.argv[1]))
     if os.environ.get('DM_OODLE_SERVE'): sys.exit(serve(Decoder(sys.argv[1])))
     die('oodle_emu: neither DM_OODLE_SERVE nor DM_OODLE_JOB is set: the emulator runs only the decoder tool mode (booting a game needs a Mac with Apple silicon)')
 

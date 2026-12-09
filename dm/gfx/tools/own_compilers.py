@@ -76,6 +76,12 @@ if __name__ == '__main__':
         msg = check_metal()
         if msg: print(msg)
         sys.exit(1 if msg else 0)
+    if os.name == 'nt':
+        _win_dir = os.path.normpath(os.path.join(HERE, '..', '..', '..', 'win'))
+        if os.path.isfile(os.path.join(_win_dir, 'dmsh_win_pool.py')):
+            if _win_dir not in sys.path: sys.path.insert(0, _win_dir)
+            import dmsh_win_pool
+            dmsh_win_pool.install()
     tool_lock.check_tools = check_tools   # dmsh_build.py imports the same module object and calls it through the module
     sys.argv = [os.path.join(HERE, 'dmsh_build.py'), *sys.argv[1:]]
     runpy.run_path(sys.argv[0], run_name='__main__')

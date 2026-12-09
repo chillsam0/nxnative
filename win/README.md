@@ -8,8 +8,8 @@ Status: **builds playable unsigned iOS IPAs on Windows 10/11 and Linux** (see [T
 Verified on Windows 11 with LLVM 23.1.4, Metal Developer Tools for Windows 6.2 (`metal 32023.850`) and the iPhoneOS 27.1 SDK from `Xcode_27.1.xip`:
 
 - **Shaders:** MSL shaders compile to `.metallib` via Apple's Metal Developer Tools for Windows (`air64-apple-ios*` and macOS).
-- **Compile & link:** `win/compile_check.py` compiles and links all app sources with LLVM `clang` + `ld64.lld` (host, NVN-on-Metal 4, Vulkan/GL layers, libvpx, dav1d, iOS front end, and `Launcher.m`).
-- **Unit tests:** `win/tests/test_win.py` covers toolchain discovery, `xcrun` argument mapping, `sitecustomize` shims (including AES ECB/CBC), `pack_ipa.py`, `extract_xip.py`, `mods.py` (including `RomFS.img` overlays), `sdk_auto_cuts.py`, shared object caching, GUI CLI args, and upstream parity checks (hook signatures, `Launcher.m` `@_cdecl` exports, and `project.yml` `Info.plist` keys). Also run automatically on Windows and Ubuntu via `.github/workflows/win-tests.yml`.
+- **Compile & link:** `win/compile_check.py` compiles and links all app sources with LLVM `clang` + `ld64.lld` (host, NVN-on-Metal 4, Vulkan/GL layers, spirv-cross, libvpx, dav1d, opus, iOS front end, `DmAchievementsUI.m`, and `Launcher.m`).
+- **Unit tests:** `win/tests/test_win.py` covers toolchain discovery, `xcrun` argument mapping, `sitecustomize` shims (including AES ECB/CBC), `pack_ipa.py`, `extract_xip.py`, `mods.py` (including `RomFS.img` overlays), `sdk_auto_cuts.py`, shared object caching, GUI CLI args, Windows spawn shader pooling (`dmsh_win_pool.py`), Achievements catalogs/ABI parity, and upstream parity checks (hook signatures, `Launcher.m` `@_cdecl` exports, and `project.yml` `Info.plist` keys). Also run automatically on Windows and Ubuntu via `.github/workflows/win-tests.yml`.
 
 ## How each macOS step is replaced
 
@@ -21,7 +21,8 @@ Verified on Windows 11 with LLVM 23.1.4, Metal Developer Tools for Windows 6.2 (
 | Darwin compiler-rt (`@available`) | `win/ios/compat_rt.c` (`__isPlatformVersionAtLeast` through `_availability_version_check`), used only when LLVM has no `libclang_rt.ios.a` | `win/ios/compat_rt.c` |
 | `actool` asset catalog, `sips`, `plutil` | Loose PNG icons named in `CFBundleIcons` (Pillow), `plistlib` | `win/build_app.py` |
 | `make -n -B dmhost` (source list) | `dm/host/Makefile` source rules reproduced and checked by `test_win.py` | `build_app.host_sources()` |
-| `dmsh_xlate` / `nx_extract` apphosts (Mach-O) | Native Windows/Linux builds under `win/build/tools/` (with `dotnet dmsh_xlate.dll` fallback), stamped with the locked `--source-sha` | `win/pyshim/sitecustomize.py` |
+| `dmsh_xlate` / `nx_extract` apphosts (Mach-O) | Native Windows/Linux ReadyToRun builds under `win/build/tools/` (with `.sha_cache` and `dotnet dmsh_xlate.dll` fallback), stamped with the locked `--source-sha` | `win/build_ipa_windows.py`, `win/pyshim/sitecustomize.py` |
+| `multiprocessing` `fork` pool in `dmsh_build.py` | Spawn-based worker pool + localhost TCP `shader_cache.Served` shim (keeps `DMSH_CHAIN` untouched) | `win/dmsh_win_pool.py` |
 | CommonCrypto `CCCrypt` (`dm/tools/aes.py`) | Windows CNG (`bcrypt.dll`) on Windows; OpenSSL `libcrypto` (with `cryptography` fallback) on Linux — AES-128/192/256 ECB & CBC | `win/pyshim/sitecustomize.py` |
 | Mac host decoder / GLSLC tool mode | Emulated ARM64 machine (`unicorn`) running the game's own Oodle/LZ5 decoder or `subsdk` GLSLC compiler | `win/arm64_emu.py`, `win/oodle_emu.py`, `win/glslc_emu.py` |
 | Hand-registered SDK address-region cuts | Automatic pattern matcher for unregistered `sdk` builds | `win/sdk_auto_cuts.py` |
@@ -31,11 +32,16 @@ Verified on Windows 11 with LLVM 23.1.4, Metal Developer Tools for Windows 6.2 (
 
 These steps already run on Windows as they are: `nx_extract` (.NET, LibHac), the NSO rewriter (`patch_nso.py`), shader translation (`dmsh_xlate`), spirv-cross, reflection and tables (`dmsh_build.py`, `c1_guard.py`, `cb_extent.py`), LZHAM decompression (`dm/gfx/tools/lzham.py` compiled to a Windows DLL), and `pack_ipa.py`.
 
-### GUI and Mods
+### GUI, Mods, and Achievements
 
-- **Desktop GUI (Windows):** Double-click `Build-IPA-GUI.bat` in the repository root (or run `pythonw win/gui.pyw`) to drag-and-drop or pick game files (`.nsp`, `.xci`, `.nsz`, `.xcz`, `.nup`), `prod.keys`, or a `mods/` folder, configure advanced options (app name, language, bundle ID, FPS counter, custom icon, PSO iOS target, clean compile cache), inspect/re-check tools or extract `Xcode_*.xip` from the status pill, and monitor live JSON progress.
+- **Desktop GUI (Windows):** Double-click `Build-IPA-GUI.bat` in the repository root (prefers Python 3.14 when installed with `lz4`, falling back to default `pythonw`; or run `pythonw win/gui.pyw`) to drag-and-drop or pick game files (`.nsp`, `.xci`, `.nsz`, `.xcz`, `.nup`), `prod.keys`, or a `mods/` folder, configure advanced options (app name, language, bundle ID, FPS counter, custom icon, PSO iOS target, clean compile cache), inspect/re-check tools or extract `Xcode_*.xip` from the status pill, and monitor live JSON progress.
 - **Game mods (`win/mods.py`):** Place Switch-style mods in a `mods/` folder beside your game files (or pass `--mods <dir>`): `mods/<name>/exefs/<build ID>.ips` or `*.pchtxt`, `mods/<name>/romfs/...`, or Atmosphere's `mods/atmosphere/contents/<title ID>/exefs|romfs`. Code patches become verified rewriter cuts (profile fixes take precedence on overlap); RomFS mods overlay directly onto `RomFS.img` (or folder RomFS via hard links) with stamp-based reuse.
-- **Shared compile cache:** Game-independent C/assembly objects (`libvpx`, `dav1d`) and `host_msl_gen.h` are cached under `win/build/obj` and `win/build/host_msl` across games (pass `--clean-obj` to clear the shared object cache).
+- **Built-in Achievements (`dm/host/hle_achievements.c`, `dm/ios/Sources/DmAchievementsUI.m`):** Supports bundled (`dm/games/<title_id>/achievements.tsv` + `achievements_icons/`) and user-supplied (`Documents/achievements/<title_id>.tsv` + `icons/`) achievement sets with native toast banners, synthesized unlock chime, Steam-style rarity tiers, and an in-game Achievements viewer sheet. Three trigger modes are supported:
+  - `hook[:<match_id>]` — automatic `OBS_ACHIEVEMENT` observation gates placed by `patch_nso.py` (currently GameMaker Studio 2 YYC scripts and Unity IL2CPP `AchievementData::OnAcquired` / `FlagInitStart`), with zero runtime code patching.
+  - `mem:<cond>[ && ...]` — RetroAchievements-style per-frame guest memory watchers (`[delta:]<type>:<base>+<off>[->+<off2>...]<op><val>`).
+  - `save:<cond>[ && ...]` — save-file watchers (`exists:`, `contains:`, or `<type>:<relpath>@<offset><op><val>`) checked on initial mount and every `nn::fs::Commit`.
+  - Generate or validate catalogs and Steam icons with `python win/fetch_achievements.py --steam-app <appid> --title-id <title_id>` or `python win/fetch_achievements.py --validate`. Disable at runtime with `DM_ACHIEVEMENTS=0`.
+- **Shared compile cache:** Game-independent C/assembly objects (`libvpx`, `dav1d`, `opus`, `spirv-cross`) and `host_msl_gen.h` are cached under `win/build/obj` and `win/build/host_msl` across games (pass `--clean-obj` to clear the shared object cache).
 
 ### LÖVE games without the Mac host
 

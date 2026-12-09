@@ -93,6 +93,9 @@ class HostSources(unittest.TestCase):
         self.assertTrue(any('libvpx' in str(f) for f in files))
         self.assertTrue(any('dav1d' in str(f) for f in files))
         self.assertTrue(any('opus' in str(f) for f in files))
+        self.assertIn('vk_spirv.cpp', names)
+        self.assertIn('spirv_msl.cpp', names)
+        self.assertTrue(any('spirv-cross' in str(f) for f in files))
         self.assertTrue(all(f.exists() for f in files))
         self.assertEqual(incs[0], (REPO / 'dm/gfx/nvn/include').resolve())
 
@@ -250,6 +253,7 @@ class LinkFilelist(unittest.TestCase):
             build_app.subprocess.run = orig_run
             build_app.compat_rt_needed = orig_rt
         self.assertEqual(seen['filelist'], [str(o) for o in objs])
+        self.assertIn('-lc++', seen['args'])
         self.assertLess(sum(len(a) + 1 for a in seen['args']), 4096)
 
 
@@ -588,7 +592,7 @@ up = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(up)
 up.say = lambda *_a, **_kw: None
 biw.install_hooks(up, repo=Path({str(REPO)!r}), mods_dir=root / 'mods')
-out_rfs = up.packed_romfs(Path({str(REPO)!r}), game_dir, 0x0100000000000000)
+out_rfs = up.packed_romfs(Path({str(REPO)!r}), game_dir, 0x0100000000000000, trinity_overlay=None)
 assert (out_rfs / 'hello.txt').read_bytes() == b'modded!'
 print('packed_romfs mods ok')
 """
@@ -737,6 +741,116 @@ class EmuHelpers(unittest.TestCase):
             self.assertIsNone(glslc_emu.glslc_module(exefs))
         self.assertEqual(glslc_emu.fnv(b''), 0xcbf29ce484222325)
         self.assertEqual(glslc_emu.fnv(b'foobar'), 0x85944171f73967e8)
+
+
+class WinSpawnShaderPool(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Windows-only spawn shader pool')
+    def test_served_remote_tcp_roundtrip(self):
+        if 'fcntl' not in sys.modules:
+            import importlib.util as _iu
+            _sp = _iu.spec_from_file_location('_nxw_shim_test', WIN / 'pyshim/sitecustomize.py')
+            _sp.loader.exec_module(_iu.module_from_spec(_sp))
+        sys.path.insert(0, str(REPO / 'dm/tools'))
+        import shader_cache
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / 'cas.db'
+            store = shader_cache.Store(db)
+            served = shader_cache.Served(store, 2)
+            try:
+                r1 = shader_cache.Remote.connect(served.connect_info())
+                r2 = shader_cache.Remote.connect(served.connect_info())
+                try:
+                    r1.put('metallib/ios/a.metallib', b'MTLB' + b'x' * 200)
+                    self.assertTrue(r2.has('metallib/ios/a.metallib'))
+                    self.assertEqual(r2.get('metallib/ios/a.metallib'), b'MTLB' + b'x' * 200)
+                    r2.put_many([('stage/k/1', b'one' * 40), ('stage/k/2', b'two' * 40)])
+                    self.assertEqual(r1.get('stage/k/1'), b'one' * 40)
+                    self.assertEqual(r1.get('stage/k/2'), b'two' * 40)
+                    r1.delete_prefix('stage/k/')
+                    self.assertFalse(r2.has('stage/k/1'))
+                finally:
+                    r1.close(); r2.close()
+            finally:
+                served.close(); store.close()
+
+    def test_dmsh_build_ast_anchors(self):
+        import ast
+        build_py = REPO / 'dm/gfx/tools/dmsh_build.py'
+        tree = ast.parse(build_py.read_text(encoding='utf-8'), filename=str(build_py))
+        cut_idx = end_idx = None
+        for idx, node in enumerate(tree.body):
+            if (cut_idx is None and isinstance(node, ast.Assign)
+                    and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id == 'keys'
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == 'build_keys'):
+                cut_idx = idx
+            elif (cut_idx is not None and isinstance(node, ast.Assign)
+                    and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id == 'SERVED'):
+                end_idx = idx
+                break
+        self.assertIsNotNone(cut_idx, 'keys = build_keys(...) anchor missing in dmsh_build.py')
+        self.assertIsNotNone(end_idx, 'SERVED anchor missing in dmsh_build.py')
+        fn_names = {n.name for n in tree.body[cut_idx:end_idx] if isinstance(n, ast.FunctionDef)}
+        self.assertIn('fin_worker', fn_names)
+
+
+class Achievements(unittest.TestCase):
+    def test_bundled_catalogs_valid(self):
+        import fetch_achievements as fa
+        catalogs = sorted((REPO / 'dm/games').glob('*/achievements.tsv'))
+        self.assertGreaterEqual(len(catalogs), 2)
+        for tsv in catalogs:
+            entries, errs = fa.validate_catalog(tsv, check_icons=True)
+            self.assertEqual(errs, [], f'{tsv} validation errors: {errs}')
+            self.assertGreater(len(entries), 0)
+
+    def test_format_and_trigger_validation(self):
+        import fetch_achievements as fa
+        rows = [
+            {'id': '01_intro', 'title': 'First Step', 'description': 'Finish intro', 'global_pct': 91.2, 'hidden': False, 'trigger': 'hook'},
+            {'id': '02_boss', 'title': 'Boss Down', 'description': 'Defeat boss', 'global_pct': 34.5, 'hidden': True, 'trigger': 'hook:deadbeef'},
+            {'id': '03_hp', 'title': 'Full HP', 'description': 'Reach 100 HP', 'global_pct': 12.0, 'hidden': False, 'trigger': 'mem:delta:u32:main+0x1200->+0x18>=100 && u8:heap+0x40==1'},
+            {'id': '04_save', 'title': 'Clear', 'description': 'Beat game', 'global_pct': 5.5, 'hidden': True, 'trigger': 'save:exists:slot0.sav && contains:slot0.sav:CLEAR && u32:slot0.sav@0x10>=1'},
+        ]
+        tsv_text = fa.format_tsv(rows, header_comments=['Test Game (0100000000000000)'])
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'achievements.tsv'
+            p.write_text(tsv_text, encoding='utf-8')
+            parsed, errs = fa.validate_catalog(p, check_icons=False)
+            self.assertEqual(errs, [])
+            self.assertEqual(len(parsed), 4)
+        self.assertIsNotNone(fa.validate_trigger('bad:expr'))
+        self.assertIsNotNone(fa.validate_trigger('mem:badtype:main+0x10==1'))
+        self.assertIsNotNone(fa.validate_trigger('save:u32:slot0.sav==1'))
+
+    def test_obs_achievement_constant_and_wiring_parity(self):
+        import re
+        dm_h = (REPO / 'dm/host/dm.h').read_text(encoding='utf-8')
+        patch_py = (REPO / 'dm/tools/patch_nso.py').read_text(encoding='utf-8')
+        m_c = re.search(r'OBS_ACHIEVEMENT\s*=\s*(\d+)', dm_h)
+        self.assertIsNotNone(m_c, 'OBS_ACHIEVEMENT missing in dm/host/dm.h')
+        self.assertIn('OBS_ACHIEVEMENT', patch_py)
+        self.assertIn(f', {m_c.group(1)}', patch_py)
+
+        # Host source list picks up hle_achievements.c automatically
+        items, _ = build_app.host_sources(Path('/tmp/gh'), Path('/tmp/msl'))
+        names = {f.name for f, _, _ in items}
+        self.assertIn('hle_achievements.c', names)
+
+        # UI and packaging parity across Swift, UIKit Launcher.m, build_ipa.sh, and build_app.py
+        ui_m = (REPO / 'dm/ios/Sources/DmAchievementsUI.m').read_text(encoding='utf-8')
+        self.assertIn('void dm_achievements_show(void)', ui_m)
+        self.assertIn('void front_achievement_unlocked(', ui_m)
+        for rel in ('dm/ios/Sources/GameMenu.swift', 'win/ios/Launcher.m'):
+            self.assertIn('dm_achievements_show', (REPO / rel).read_text(encoding='utf-8'), rel)
+        for rel in ('dm/ios/tools/build_ipa.sh', 'win/build_app.py'):
+            src = (REPO / rel).read_text(encoding='utf-8')
+            self.assertIn('achievements.tsv', src, rel)
+            self.assertIn('achievements_icons', src, rel)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

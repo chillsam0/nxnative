@@ -5,7 +5,7 @@
 # signature with: a CodeDirectory (SHA-256, 4 KB pages, the main-binary exec segment, special slots for the requirements, the entitlements and their DER form),
 # an empty requirements set, the entitlements plist and the DER entitlements.
 # Usage: macho_sign.py <executable> <identifier> <entitlements.plist>
-import hashlib, plistlib, struct, sys
+import concurrent.futures as cf, hashlib, mmap, os, plistlib, struct, sys
 
 CSMAGIC_REQUIREMENTS, CSMAGIC_CODEDIRECTORY, CSMAGIC_EMBEDDED_SIGNATURE = 0xfade0c01, 0xfade0c02, 0xfade0cc0
 CSMAGIC_ENTITLEMENTS, CSMAGIC_ENTITLEMENTS_DER = 0xfade7171, 0xfade7172
@@ -38,63 +38,102 @@ def der_entitlements(ents):   # Apple's form: [APPLICATION 16] { INTEGER 1, [CON
 def blob(magic, body): return struct.pack('>II', magic, 8 + len(body)) + body
 
 
+def _hash_range(mv, code_limit, start_page, end_page):
+    sha256 = hashlib.sha256
+    ps = 1 << PAGE
+    out = bytearray((end_page - start_page) * 32)
+    pos = 0
+    for i in range(start_page, end_page):
+        lo = i << PAGE
+        hi = lo + ps
+        if hi > code_limit: hi = code_limit
+        out[pos:pos + 32] = sha256(mv[lo:hi]).digest()
+        pos += 32
+    return bytes(out)
+
+
 def sign(path, ident, ents):
-    b = bytearray(open(path, 'rb').read())
-    magic, cpu, sub, ftype, ncmds, sizeofcmds, flags, _ = struct.unpack_from('<IiiIIIII', b, 0)
-    if magic != 0xfeedfacf: sys.exit(f'{path}: not a 64-bit Mach-O')
-    o, sig_lc, linkedit, text = 32, None, None, None
-    for _ in range(ncmds):
-        cmd, cs = struct.unpack_from('<II', b, o)
-        if cmd == LC_CODE_SIGNATURE: sig_lc = o
-        if cmd == LC_SEGMENT_64:
-            name = bytes(b[o + 8:o + 24]).rstrip(b'\0')
-            if name == b'__LINKEDIT': linkedit = o
-            if name == b'__TEXT': text = o
-        o += cs
-    if sig_lc is None or linkedit is None: sys.exit(f'{path}: no LC_CODE_SIGNATURE (link with -Wl,-adhoc_codesign)')
-    dataoff = struct.unpack_from('<I', b, sig_lc + 8)[0]
-    code_limit = dataoff
-    xml = plistlib.dumps(ents, fmt=plistlib.FMT_XML)
-    reqs = blob(CSMAGIC_REQUIREMENTS, struct.pack('>I', 0))
-    ent = blob(CSMAGIC_ENTITLEMENTS, xml)
-    entd = blob(CSMAGIC_ENTITLEMENTS_DER, der_entitlements(ents))
-    nslots = CSSLOT_DER
-    npages = (code_limit + (1 << PAGE) - 1) >> PAGE
-    ident_b = ident.encode() + b'\0'
-    hdr = 88   # CodeDirectory version 0x20400 header (through execSegFlags)
-    hash_off = hdr + len(ident_b) + nslots * 32
-    cd_len = hash_off + npages * 32
-    text_fo, text_fs = struct.unpack_from('<QQ', b, text + 40) if text is not None else (0, 0)
-    # the signature's final size is known before hashing: write the load command and __LINKEDIT sizes first (they are inside the hashed pages)
-    def superblob(cd):
-        items = [(CSSLOT_CODEDIRECTORY, cd), (CSSLOT_REQUIREMENTS, reqs), (CSSLOT_ENTITLEMENTS, ent), (CSSLOT_DER, entd)]
-        off = 12 + 8 * len(items); index = b''; body = b''
-        for slot, bl in items: index += struct.pack('>II', slot, off + len(body)); body += bl
-        return struct.pack('>III', CSMAGIC_EMBEDDED_SIGNATURE, 12 + len(index) + len(body), len(items)) + index + body
-    total = len(superblob(b'\0' * cd_len))
-    size = (total + 15) & ~15
-    struct.pack_into('<I', b, sig_lc + 12, size)
-    le_fo = struct.unpack_from('<Q', b, linkedit + 40)[0]
-    new_le = dataoff + size - le_fo
-    # segment_command_64: cmd, cmdsize, segname[16], vmaddr @24, vmsize @32, fileoff @40, filesize @48, maxprot @56, initprot @60 (vmsize and filesize were written one
-    # field late, over filesize and the protections: iOS killed the app before main, with no log)
-    struct.pack_into('<Q', b, linkedit + 32, (new_le + 0x3fff) & ~0x3fff)   # vmsize, 16 KB pages
-    struct.pack_into('<Q', b, linkedit + 48, new_le)                          # filesize
-    del b[dataoff:]
-    special = {CSSLOT_REQUIREMENTS: reqs, CSSLOT_ENTITLEMENTS: ent, CSSLOT_DER: entd}
-    slots = b''.join(hashlib.sha256(special[i]).digest() if i in special else b'\0' * 32 for i in range(nslots, 0, -1))
-    hashes = b''.join(hashlib.sha256(bytes(b[i << PAGE:min((i + 1) << PAGE, code_limit)])).digest() for i in range(npages))
-    cd = struct.pack('>IIIIIIIIIBBBBIIIIQQQQ',
-                     CSMAGIC_CODEDIRECTORY, cd_len, 0x20400, 0x2,          # magic, length, version, flags (adhoc)
-                     hash_off, hdr, nslots, npages, code_limit,            # hashOffset, identOffset, nSpecialSlots, nCodeSlots, codeLimit
-                     32, 2, 0, PAGE, 0,                                    # hashSize, hashType SHA-256, platform, pageSize, spare2
-                     0, 0, 0, 0,                                           # scatterOffset, teamOffset, spare3, codeLimit64 (0: codeLimit holds it)
-                     text_fo, text_fs, 1)                                  # execSegBase, execSegLimit, execSegFlags (main binary)
-    assert len(cd) == hdr, len(cd)
-    cd += ident_b + slots + hashes
-    sb = superblob(cd)
-    b += sb + b'\0' * (size - len(sb))
-    open(path, 'wb').write(bytes(b))
+    with open(path, 'r+b') as f:
+        hdr0 = f.read(32)
+        if len(hdr0) < 32: sys.exit(f'{path}: truncated Mach-O header')
+        magic, cpu, sub, ftype, ncmds, sizeofcmds, flags, _ = struct.unpack_from('<IiiIIIII', hdr0, 0)
+        if magic != 0xfeedfacf: sys.exit(f'{path}: not a 64-bit Mach-O')
+        b = bytearray(hdr0 + f.read(sizeofcmds))
+        o, sig_lc, linkedit, text = 32, None, None, None
+        for _ in range(ncmds):
+            cmd, cs = struct.unpack_from('<II', b, o)
+            if cmd == LC_CODE_SIGNATURE: sig_lc = o
+            if cmd == LC_SEGMENT_64:
+                name = bytes(b[o + 8:o + 24]).rstrip(b'\0')
+                if name == b'__LINKEDIT': linkedit = o
+                if name == b'__TEXT': text = o
+            o += cs
+        if sig_lc is None or linkedit is None: sys.exit(f'{path}: no LC_CODE_SIGNATURE (link with -Wl,-adhoc_codesign)')
+        dataoff = struct.unpack_from('<I', b, sig_lc + 8)[0]
+        code_limit = dataoff
+        xml = plistlib.dumps(ents, fmt=plistlib.FMT_XML)
+        reqs = blob(CSMAGIC_REQUIREMENTS, struct.pack('>I', 0))
+        ent = blob(CSMAGIC_ENTITLEMENTS, xml)
+        entd = blob(CSMAGIC_ENTITLEMENTS_DER, der_entitlements(ents))
+        nslots = CSSLOT_DER
+        npages = (code_limit + (1 << PAGE) - 1) >> PAGE
+        ident_b = ident.encode() + b'\0'
+        hdr = 88   # CodeDirectory version 0x20400 header (through execSegFlags)
+        hash_off = hdr + len(ident_b) + nslots * 32
+        cd_len = hash_off + npages * 32
+        text_fo, text_fs = struct.unpack_from('<QQ', b, text + 40) if text is not None else (0, 0)
+        # the signature's final size is known before hashing: write the load command and __LINKEDIT sizes first (they are inside the hashed pages)
+        def superblob(cd):
+            items = [(CSSLOT_CODEDIRECTORY, cd), (CSSLOT_REQUIREMENTS, reqs), (CSSLOT_ENTITLEMENTS, ent), (CSSLOT_DER, entd)]
+            off = 12 + 8 * len(items); index = b''; body = b''
+            for slot, bl in items: index += struct.pack('>II', slot, off + len(body)); body += bl
+            return struct.pack('>III', CSMAGIC_EMBEDDED_SIGNATURE, 12 + len(index) + len(body), len(items)) + index + body
+        total = 12 + 8 * 4 + cd_len + len(reqs) + len(ent) + len(entd)
+        size = (total + 15) & ~15
+        struct.pack_into('<I', b, sig_lc + 12, size)
+        le_fo = struct.unpack_from('<Q', b, linkedit + 40)[0]
+        new_le = dataoff + size - le_fo
+        # segment_command_64: cmd, cmdsize, segname[16], vmaddr @24, vmsize @32, fileoff @40, filesize @48, maxprot @56, initprot @60 (vmsize and filesize were written one
+        # field late, over filesize and the protections: iOS killed the app before main, with no log)
+        struct.pack_into('<Q', b, linkedit + 32, (new_le + 0x3fff) & ~0x3fff)   # vmsize, 16 KB pages
+        struct.pack_into('<Q', b, linkedit + 48, new_le)                          # filesize
+        # Patch header + load commands in-place before hashing 0..code_limit
+        f.seek(0)
+        f.write(b)
+        f.flush()
+        special = {CSSLOT_REQUIREMENTS: reqs, CSSLOT_ENTITLEMENTS: ent, CSSLOT_DER: entd}
+        slots = b''.join(hashlib.sha256(special[i]).digest() if i in special else b'\0' * 32 for i in range(nslots, 0, -1))
+        if code_limit == 0:
+            hashes = b''
+        else:
+            mm = mmap.mmap(f.fileno(), code_limit, access=mmap.ACCESS_READ)
+            try:
+                mv = memoryview(mm)
+                try:
+                    workers = min(os.cpu_count() or 1, max(1, npages // 256))
+                    if workers > 1:
+                        step = (npages + workers - 1) // workers
+                        ranges = [(p, min(p + step, npages)) for p in range(0, npages, step)]
+                        with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+                            hashes = b''.join(ex.map(lambda r: _hash_range(mv, code_limit, r[0], r[1]), ranges))
+                    else:
+                        hashes = _hash_range(mv, code_limit, 0, npages)
+                finally:
+                    mv.release()
+            finally:
+                mm.close()
+        cd = struct.pack('>IIIIIIIIIBBBBIIIIQQQQ',
+                         CSMAGIC_CODEDIRECTORY, cd_len, 0x20400, 0x2,          # magic, length, version, flags (adhoc)
+                         hash_off, hdr, nslots, npages, code_limit,            # hashOffset, identOffset, nSpecialSlots, nCodeSlots, codeLimit
+                         32, 2, 0, PAGE, 0,                                    # hashSize, hashType SHA-256, platform, pageSize, spare2
+                         0, 0, 0, 0,                                           # scatterOffset, teamOffset, spare3, codeLimit64 (0: codeLimit holds it)
+                         text_fo, text_fs, 1)                                  # execSegBase, execSegLimit, execSegFlags (main binary)
+        assert len(cd) == hdr, len(cd)
+        cd += ident_b + slots + hashes
+        sb = superblob(cd)
+        f.seek(dataoff)
+        f.write(sb + b'\0' * (size - len(sb)))
+        f.truncate(dataoff + size)
     return len(sb)
 
 

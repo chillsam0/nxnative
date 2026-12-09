@@ -14,19 +14,49 @@ REPO = WIN.parent
 SHIM = WIN / 'pyshim'
 
 
+def _cached_tool_sha(exe):
+    """Read cached --source-sha keyed by (size, mtime_ns), avoiding repeated .NET CLR cold starts."""
+    try:
+        st = exe.stat()
+        cf = exe.with_suffix('.sha_cache')
+        tag = f'{st.st_size}:{st.st_mtime_ns}'
+        if cf.is_file():
+            lines = cf.read_text(encoding='utf-8').splitlines()
+            if len(lines) == 2 and lines[0] == tag:
+                return lines[1].strip()
+    except OSError:
+        tag = None
+    r = subprocess.run([str(exe), '--source-sha'], capture_output=True, text=True, timeout=60, errors='replace')
+    if r.returncode != 0:
+        return None
+    got = r.stdout.strip()
+    if tag is not None:
+        try: exe.with_suffix('.sha_cache').write_text(f'{tag}\n{got}\n', encoding='utf-8')
+        except OSError: pass
+    return got
+
+
 def _ensure_dotnet_tool(proj_rel, out_rel, exe_name, want_sha, extra_args=()):
     out_dir = WIN / out_rel
     exe = out_dir / (f'{exe_name}.exe' if os.name == 'nt' else exe_name)
-    if exe.is_file():
-        r = subprocess.run([str(exe), '--source-sha'], capture_output=True, text=True)
-        if r.returncode == 0 and r.stdout.strip() == want_sha:
-            return exe
+    r2r_mark = out_dir / '.r2r'
+    if exe.is_file() and r2r_mark.is_file() and _cached_tool_sha(exe) == want_sha:
+        return exe
     proj = REPO / proj_rel
-    print(f'[nxnative-win] building {exe_name} from {proj_rel}...', flush=True)
-    r = subprocess.run(['dotnet', 'build', str(proj), '-c', 'Release', '-p:PublishAot=false', *extra_args, '-o', str(out_dir), '-v', 'quiet', '-nologo'],
+    print(f'[nxnative-win] building {exe_name} (ReadyToRun) from {proj_rel}...', flush=True)
+    # PublishReadyToRun precompiles IL to native x64/arm64 code so every invocation skips CLR JIT (~3-5x faster)
+    r = subprocess.run(['dotnet', 'publish', str(proj), '-c', 'Release', '-p:PublishAot=false', '-p:PublishReadyToRun=true',
+                        '--self-contained', 'false', *extra_args, '-o', str(out_dir), '-v', 'quiet', '-nologo'],
                        capture_output=True, text=True)
     if r.returncode != 0 or not exe.is_file():
-        sys.exit(f'[RED] failed to build {exe_name}:\n{(r.stderr or r.stdout)[-2000:]}')
+        r = subprocess.run(['dotnet', 'build', str(proj), '-c', 'Release', '-p:PublishAot=false', *extra_args, '-o', str(out_dir), '-v', 'quiet', '-nologo'],
+                           capture_output=True, text=True)
+        if r.returncode != 0 or not exe.is_file():
+            sys.exit(f'[RED] failed to build {exe_name}:\n{(r.stderr or r.stdout)[-2000:]}')
+    try: r2r_mark.write_text('1\n', encoding='utf-8')
+    except OSError: pass
+    try: exe.with_suffix('.sha_cache').unlink(missing_ok=True)
+    except OSError: pass
     return exe
 
 
@@ -78,27 +108,51 @@ def _prepare_auto_sdk_cuts(repo, exe_dir, out_json, log=print):
     sdk_p = Path(exe_dir) / 'sdk'
     if not sdk_p.is_file(): return None
     try:
-        sys.path.insert(0, str(repo / 'dm/tools'))
-        import nso_syms, nso_match
+        # Read only the 0x50-byte NSO header first to avoid decompressing sdk on registered builds or cache hits
+        with open(sdk_p, 'rb') as f:
+            hdr = f.read(0x50)
+        if len(hdr) < 0x50: return None
+        bid = hdr[0x40:0x50].hex()
         sdk_pf = repo / 'dm/tools/sdk_patches.py'
+        auto_pf = WIN / 'sdk_auto_cuts.py'
+        out_json = Path(out_json)
+        stamp_p = out_json.with_suffix('.stamp')
+        s_sdk, s_sp, s_ap = sdk_p.stat(), sdk_pf.stat(), auto_pf.stat()
+        sig = f'{bid}:{s_sdk.st_size}:{s_sdk.st_mtime_ns}:{s_sp.st_size}:{s_sp.st_mtime_ns}:{s_ap.st_size}:{s_ap.st_mtime_ns}'
+        if stamp_p.is_file():
+            try:
+                cached = stamp_p.read_text(encoding='utf-8').splitlines()
+                if len(cached) >= 2 and cached[0] == sig:
+                    return out_json if (cached[1] == '1' and out_json.is_file()) else None
+            except OSError:
+                pass
+        sys.path.insert(0, str(repo / 'dm/tools'))
+        import nso_syms, nso_match, struct
         spec = importlib.util.spec_from_file_location('_nxw_sdk_patches', sdk_pf)
         sdk_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(sdk_mod)
-        raw = sdk_p.read_bytes()
-        bid = raw[0x40:0x50].hex()
+        def _save_stamp(has_cuts):
+            try:
+                stamp_p.parent.mkdir(parents=True, exist_ok=True)
+                stamp_p.write_text(f'{sig}\n{"1" if has_cuts else "0"}\n', encoding='utf-8')
+            except OSError:
+                pass
         if bid in getattr(sdk_mod, 'CUTS', {}):
+            _save_stamp(False)
             return None
-        import struct
-        text_end = struct.unpack_from('<III', raw, 0x10)[2]
+        text_end = struct.unpack_from('<III', hdr, 0x10)[2]
         img = nso_syms.load(str(sdk_p))
         if nso_match.resolve(img, text_end, getattr(sdk_mod, 'MATCH_CUTS', {}).get('sdk', []), report=lambda _: None, red=False):
+            _save_stamp(False)
             return None
         import sdk_auto_cuts
         cuts = sdk_auto_cuts.find(img, text_end, log=log)
-        if not cuts: return None
-        out_json = Path(out_json)
+        if not cuts:
+            _save_stamp(False)
+            return None
         out_json.parent.mkdir(parents=True, exist_ok=True)
         out_json.write_text(json.dumps({bid: [list(c) for c in cuts]}, indent=1) + '\n', encoding='utf-8')
+        _save_stamp(True)
         log(f'sdk auto cuts: {len(cuts)} fallback cut(s) for unregistered sdk {bid[:16]}')
         return out_json
     except Exception as e:
@@ -145,9 +199,8 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
 
     if nx_exe is not None:
         def find_nx_extract(repo, env):
-            r = subprocess.run([str(nx_exe), '--source-sha'], capture_output=True, text=True, env=env, timeout=60, errors='replace')
-            got, want = r.stdout.strip(), up.nx_extract_source_sha(repo)
-            if r.returncode or got != want:
+            got, want = _cached_tool_sha(nx_exe), up.nx_extract_source_sha(repo)
+            if not got or got != want:
                 raise BuildError(f'nx_extract mismatch ({got} / {want}): delete win/build/tools/nx_extract and rerun')
             return nx_exe
         up.find_nx_extract = find_nx_extract
@@ -191,8 +244,8 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
     up.rewrite = rewrite
 
     orig_packed_romfs = up.packed_romfs
-    def packed_romfs(repo, game, app):
-        source = orig_packed_romfs(repo, game, app)
+    def packed_romfs(repo, game, app, *, trinity_overlay=None):
+        source = orig_packed_romfs(repo, game, app, trinity_overlay=trinity_overlay)
         if not mods_dir:
             return source
         import mods as mods_mod
@@ -230,10 +283,9 @@ def install_hooks(up, repo=REPO, extra_paths=(), xl_exe=None, nx_exe=None, sc=No
         return type(g)(g.dir)
     up.region_check = region_skip
 
-    xc = [sys.executable, str(WIN / 'xcrun.py')]
     up.toolchain = lambda repo, env=None: (
-        ('cmd', xc + ['-sdk', 'iphoneos', 'metal', '--version']),
-        ('cmd', xc + ['-sdk', 'macosx', 'metal', '--version']),
+        ('cmd', ['xcrun', '-sdk', 'iphoneos', 'metal', '--version']),
+        ('cmd', ['xcrun', '-sdk', 'macosx', 'metal', '--version']),
         ('files', [sc]) if sc else ('cmd', [os.environ.get('SPIRV_CROSS', 'spirv-cross'), '--version']),
     )
 
@@ -346,8 +398,11 @@ def main():
     # Ensure every child Python loads our subprocess/LF/Windows shim
     os.environ['PYTHONPATH'] = os.pathsep.join([str(SHIM)] + [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p and p != str(SHIM)])
     os.environ.setdefault('PYTHONUTF8', '1')
-    os.environ.setdefault('J', str(max(8, 2 * (os.cpu_count() or 4))))
-    os.environ.setdefault('DMSH_PROCS', '0')   # Windows has no fork(); run dmsh_build.py's shader workers in threads of this process
+    _cpus = os.cpu_count() or 4
+    # 1.5x logical CPUs (12 on 8-core, 24 on 16-core, capped at 32) hides Windows CreateProcess/pipe latency
+    # without the L3/RAM thrashing of 2x; dmsh_win_pool.py runs multi-process 'spawn' workers on cold builds (>=32 misses)
+    os.environ.setdefault('J', str(max(4, min(32, (_cpus * 3) // 2))))
+    os.environ.setdefault('DMSH_PROCS', os.environ['J'])
     # Metal Developer Tools for Windows ships 32023.850 while upstream locks Xcode 27.2's 32023.922
     os.environ.setdefault('DM_ALLOW_OTHER_METAL', '1')
 

@@ -16,9 +16,11 @@
 #include <string.h>
 #include <zlib.h>
 #import "CloudSaves.h"
+#import "DmAchievementsUI.h"
 #import "DmGameMenu.h"
 #import "DmRotation.h"
 #include "account_users.h"
+#include "achievements.h"
 #include "dm_lan_peers.h"
 #include "save_sync.h"
 
@@ -129,8 +131,8 @@ static int increased_memory_limit(void) {
 static NSString *const kPrewarmUploadSetting = @"prewarm.upload";
 static NSString *const kPrewarmUploadReceipt = @"prewarm.uploadedDigest";
 static NSString *const kPrewarmUploadLabel = @"Contribute prewarm lists automatically";
-static NSString *const kPrewarmUploadDetail = @"Sends pso_user.tsv, the game title ID, and version to the nxnative inbox.";
-static NSString *const kPrewarmFilteredHeader = @"# prewarm-filtered-v1";
+static NSString *const kPrewarmUploadDetail = @"Downloads the latest GitHub prewarm list and sends only added pso_user.tsv rows, the game title ID, and version to the nxnative inbox.";
+static NSString *const kPrewarmFilteredHeader = @"# prewarm-filtered-v2";
 static const NSUInteger kPrewarmUploadMaxBytes = 32u * 1024u * 1024u;
 
 static NSString *const kPrewarmManifestLabel = @"Update prewarm list";
@@ -230,7 +232,7 @@ static NSURLSession *prewarm_upload_session(void) {
     return s;
 }
 
-static NSURLSessionUploadTask *g_prewarm_upload_task = nil;
+static NSURLSessionTask *g_prewarm_upload_task = nil;
 static BOOL g_prewarm_upload_in_flight = NO;
 
 static inline BOOL is_hex_lower(uint8_t b) { return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f'); }
@@ -422,8 +424,70 @@ static NSData *prewarm_upload_snapshot_data(NSData *rawCapture, NSData *shaderMa
     return out;
 }
 
-static void prewarm_upload_send(NSURL *file, NSURL *destination, NSURL *shaderMap) {
-    if (g_prewarm_upload_in_flight || g_prewarm_upload_task || !prewarm_upload_enabled()) return;
+static NSURL *prewarm_manifest_source_url(void);
+static NSURLSession *prewarm_manifest_session(void);
+static NSInteger prewarm_manifest_scan_validated(NSData *gzData, void (^onRow)(const uint8_t *bytes, NSUInteger len));
+
+typedef NS_ENUM(NSInteger, DmPrewarmDiffResult) {
+    DmPrewarmDiffAdded = 0,
+    DmPrewarmDiffUpToDate = 1,
+    DmPrewarmDiffInvalidManifest = 2,
+};
+
+static NSData *prewarm_canonical_row_digest(const uint8_t *bytes, NSUInteger len) {
+    NSUInteger end = len;
+    // R/M hex keys zero-extend older shorter pso_skey structs (864/880/1008 -> 1024 hex chars).
+    if (end > 2 && (bytes[0] == 'R' || bytes[0] == 'M')) {
+        while (end > 2 && bytes[end - 1] == '0') end--;
+    }
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(bytes, (CC_LONG)end, digest);
+    return [NSData dataWithBytes:digest length:CC_SHA256_DIGEST_LENGTH];
+}
+
+static DmPrewarmDiffResult prewarm_subtract_manifest(NSData *filteredData, NSData *manifestGz, NSData **addedOut) {
+    NSString *text = [[NSString alloc] initWithData:filteredData encoding:NSASCIIStringEncoding];
+    NSString *prefix = [kPrewarmFilteredHeader stringByAppendingString:@"\n"];
+    if (!text || ![text hasPrefix:prefix] || ![text hasSuffix:@"\n"]) return DmPrewarmDiffUpToDate;
+    NSString *body = [text substringWithRange:NSMakeRange(prefix.length, text.length - prefix.length - 1)];
+    NSArray<NSString *> *rawLines = [body componentsSeparatedByString:@"\n"];
+    NSMutableArray<NSString *> *candLines = [NSMutableArray arrayWithCapacity:rawLines.count];
+    NSMutableArray<NSData *> *candDigests = [NSMutableArray arrayWithCapacity:rawLines.count];
+    NSMutableSet<NSData *> *remaining = [NSMutableSet setWithCapacity:rawLines.count];
+    for (NSString *ln in rawLines) {
+        if (!ln.length) continue;
+        const char *utf8 = ln.UTF8String;
+        if (!utf8) continue;
+        NSData *dig = prewarm_canonical_row_digest((const uint8_t *)utf8, strlen(utf8));
+        if (![remaining containsObject:dig]) {
+            [remaining addObject:dig];
+            [candLines addObject:ln];
+            [candDigests addObject:dig];
+        }
+    }
+    if (!candLines.count) return DmPrewarmDiffUpToDate;
+    if (manifestGz) {
+        NSInteger scanned = prewarm_manifest_scan_validated(manifestGz, ^(const uint8_t *row, NSUInteger rlen) {
+            if (rlen == 0) return;
+            uint8_t b0 = row[0];
+            if (b0 == 'R' || b0 == 'C' || b0 == 'M' || b0 == 'G') {
+                [remaining removeObject:prewarm_canonical_row_digest(row, rlen)];
+            }
+        });
+        if (scanned < 0) return DmPrewarmDiffInvalidManifest;
+    }
+    NSMutableArray<NSString *> *added = [NSMutableArray array];
+    for (NSUInteger i = 0; i < candLines.count; i++) {
+        if ([remaining containsObject:candDigests[i]]) [added addObject:candLines[i]];
+    }
+    if (!added.count) return DmPrewarmDiffUpToDate;
+    NSString *outStr = [NSString stringWithFormat:@"%@\n%@\n", kPrewarmFilteredHeader, [added componentsJoinedByString:@"\n"]];
+    if (addedOut) *addedOut = [outStr dataUsingEncoding:NSUTF8StringEncoding];
+    return DmPrewarmDiffAdded;
+}
+
+static void prewarm_upload_send(NSURL *file, NSURL *destination, NSURL *shaderMap, NSURL *manifestURL) {
+    if (g_prewarm_upload_in_flight || g_prewarm_upload_task || !prewarm_upload_enabled() || !manifestURL) return;
     NSData *rawCapture = prewarm_read_capture_file(file);
     NSData *rawMap = [NSData dataWithContentsOfURL:shaderMap];
     if (!rawCapture || !rawMap) return;
@@ -439,55 +503,107 @@ static void prewarm_upload_send(NSURL *file, NSURL *destination, NSURL *shaderMa
         [stored[@"filterVersion"] isEqualToString:kPrewarmFilteredHeader]) {
         return;
     }
-    NSData *data = prewarm_upload_snapshot_data(rawCapture, rawMap);
-    if (!data || !data.length || data.length > kPrewarmUploadMaxBytes) return;
-    NSString *digest = sha256_hex(data);
-    NSDictionary<NSString *, NSString *> *nextReceipt = @{
-        @"destination": destKey,
-        @"captureSHA": captureSHA,
-        @"shaderMapSHA": shaderMapSHA,
-        @"filterVersion": kPrewarmFilteredHeader,
-        @"payloadSHA": digest,
-    };
-    if (stored && [stored[@"destination"] isEqualToString:destKey] && [stored[@"payloadSHA"] isEqualToString:digest]) {
-        prewarm_save_receipt(nextReceipt, defaults);
-        return;
-    }
+    NSData *filtered = prewarm_upload_snapshot_data(rawCapture, rawMap);
+    if (!filtered || !filtered.length || filtered.length > kPrewarmUploadMaxBytes) return;
     if (!prewarm_upload_enabled()) return;
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:destination cachePolicy:NSURLRequestUseProtocolCachePolicy timeoutInterval:60];
-    req.HTTPMethod = @"POST";
-    [req setValue:@"text/tab-separated-values" forHTTPHeaderField:@"Content-Type"];
+
+    NSMutableURLRequest *manifestReq = [NSMutableURLRequest requestWithURL:manifestURL cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:30];
+    manifestReq.HTTPMethod = @"GET";
     g_prewarm_upload_in_flight = YES;
-    NSURLSessionUploadTask *next = [prewarm_upload_session() uploadTaskWithRequest:req fromData:data completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
+    NSURLSessionDataTask *mTask = [prewarm_manifest_session() dataTaskWithRequest:manifestReq completionHandler:^(NSData *mBody, NSURLResponse *mResp, NSError *mErr) {
         dispatch_async(prewarm_upload_queue(), ^{
-            g_prewarm_upload_in_flight = NO;
             g_prewarm_upload_task = nil;
-            NSHTTPURLResponse *http = [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil;
-            if (!err && http.statusCode == 200 && body) {
-                id obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
-                if ([obj isKindOfClass:NSDictionary.class] && [obj[@"sha256"] isEqualToString:digest]) {
-                    prewarm_save_receipt(nextReceipt, defaults);
-                }
+            NSHTTPURLResponse *mHttp = [mResp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)mResp : nil;
+            if (mErr || !mHttp || !prewarm_upload_enabled()) {
+                g_prewarm_upload_in_flight = NO;
+                return;
             }
+            NSData *manifestGz = nil;
+            if (mHttp.statusCode == 200) {
+                if (!mBody) { g_prewarm_upload_in_flight = NO; return; }
+                manifestGz = mBody;
+            } else if (mHttp.statusCode == 404) {
+                manifestGz = nil;
+            } else {
+                g_prewarm_upload_in_flight = NO;
+                return;
+            }
+            NSData *data = nil;
+            DmPrewarmDiffResult diff = prewarm_subtract_manifest(filtered, manifestGz, &data);
+            if (diff == DmPrewarmDiffInvalidManifest) {
+                g_prewarm_upload_in_flight = NO;
+                return;
+            }
+            if (diff == DmPrewarmDiffUpToDate) {
+                prewarm_save_receipt(@{
+                    @"destination": destKey,
+                    @"captureSHA": captureSHA,
+                    @"shaderMapSHA": shaderMapSHA,
+                    @"filterVersion": kPrewarmFilteredHeader,
+                    @"payloadSHA": @"",
+                }, defaults);
+                g_prewarm_upload_in_flight = NO;
+                return;
+            }
+            if (!data || !data.length || data.length > kPrewarmUploadMaxBytes) {
+                g_prewarm_upload_in_flight = NO;
+                return;
+            }
+            NSString *digest = sha256_hex(data);
+            NSDictionary<NSString *, NSString *> *nextReceipt = @{
+                @"destination": destKey,
+                @"captureSHA": captureSHA,
+                @"shaderMapSHA": shaderMapSHA,
+                @"filterVersion": kPrewarmFilteredHeader,
+                @"payloadSHA": digest,
+            };
+            if (stored && [stored[@"destination"] isEqualToString:destKey] && [stored[@"payloadSHA"] isEqualToString:digest]) {
+                prewarm_save_receipt(nextReceipt, defaults);
+                g_prewarm_upload_in_flight = NO;
+                return;
+            }
+            if (!prewarm_upload_enabled()) {
+                g_prewarm_upload_in_flight = NO;
+                return;
+            }
+            NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:destination cachePolicy:NSURLRequestUseProtocolCachePolicy timeoutInterval:60];
+            req.HTTPMethod = @"POST";
+            [req setValue:@"text/tab-separated-values" forHTTPHeaderField:@"Content-Type"];
+            NSURLSessionUploadTask *next = [prewarm_upload_session() uploadTaskWithRequest:req fromData:data completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
+                dispatch_async(prewarm_upload_queue(), ^{
+                    g_prewarm_upload_in_flight = NO;
+                    g_prewarm_upload_task = nil;
+                    NSHTTPURLResponse *http = [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil;
+                    if (!err && http.statusCode == 200 && body) {
+                        id obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+                        if ([obj isKindOfClass:NSDictionary.class] && [obj[@"sha256"] isEqualToString:digest]) {
+                            prewarm_save_receipt(nextReceipt, defaults);
+                        }
+                    }
+                });
+            }];
+            g_prewarm_upload_task = next;
+            [next resume];
         });
     }];
-    g_prewarm_upload_task = next;
-    [next resume];
+    g_prewarm_upload_task = mTask;
+    [mTask resume];
 }
 
 void dm_prewarm_upload_schedule(void) {
     if (!prewarm_upload_enabled()) return;
     NSURL *dest = prewarm_upload_destination();
+    NSURL *manifestURL = prewarm_manifest_source_url();
     NSURL *shaderMap = prewarm_upload_shader_map();
     const char *save = getenv("DM_SAVE");
-    if (!dest || !shaderMap || !save || !*save) return;
+    if (!dest || !manifestURL || !shaderMap || !save || !*save) return;
     NSURL *file = [[NSURL fileURLWithPath:@(save)].URLByDeletingLastPathComponent URLByAppendingPathComponent:@"pso_user.tsv"];
     const char *ovr = getenv("DM_PSO_USER");
     if (ovr && *ovr) {
         NSURL *ovrURL = [NSURL fileURLWithPath:@(ovr)].URLByStandardizingPath;
         if (![ovrURL isEqual:file.URLByStandardizingPath]) return;
     }
-    dispatch_async(prewarm_upload_queue(), ^{ prewarm_upload_send(file, dest, shaderMap); });
+    dispatch_async(prewarm_upload_queue(), ^{ prewarm_upload_send(file, dest, shaderMap, manifestURL); });
 }
 
 static void prewarm_upload_set_enabled(BOOL val) {
@@ -539,18 +655,55 @@ static NSString *prewarm_manifest_installed_summary(void) {
     return @"Downloaded prewarm list active.";
 }
 
-static NSData *prewarm_gunzip(NSData *data, NSUInteger maxBytes) {
-    if (data.length < 2 || data.length > UINT32_MAX) return nil;
-    const uint8_t *raw = data.bytes;
-    if (raw[0] != 0x1f || raw[1] != 0x8b) return nil;
+static BOOL prewarm_manifest_validate_line(const uint8_t *s, NSUInteger start, NSUInteger end, NSInteger *pipelines) {
+    NSUInteger len = end - start;
+    if (len == 0) return YES;
+    uint8_t b0 = s[start];
+    if (b0 == '#') {
+        return [[NSString alloc] initWithBytes:s + start length:len encoding:NSUTF8StringEncoding] != nil;
+    }
+    if (len < 3 || s[start + 1] != '\t') return NO;
+    switch (b0) {
+    case 'R':
+        if (!is_hex_run_bytes(s, start + 2, end)) return NO;
+        (*pipelines)++;
+        return YES;
+    case 'C':
+        if (!is_lib_bytes(s, start + 2, end, NO)) return NO;
+        (*pipelines)++;
+        return YES;
+    case 'M': {
+        NSUInteger tab = start + 2;
+        while (tab < end && s[tab] != '\t') tab++;
+        if (tab >= end) return NO;
+        BOOL validTask = (tab == start + 3 && s[start + 2] == '-') || is_lib_bytes(s, start + 2, tab, NO);
+        if (!validTask || !is_hex_run_bytes(s, tab + 1, end)) return NO;
+        (*pipelines)++;
+        return YES;
+    }
+    case 'S':
+        return len >= 5 && s[end - 2] == '\t' && s[end - 1] >= '0' && s[end - 1] <= '7' &&
+               is_lib_bytes(s, start + 2, end - 2, YES);
+    case 'G':
+        return len == 35 && s[start + 18] == '\t' && is_key16_bytes(s, end, start + 2) && is_key16_bytes(s, end, start + 19);
+    default:
+        return NO;
+    }
+}
+
+static NSInteger prewarm_manifest_scan_validated(NSData *gzData, void (^onRow)(const uint8_t *bytes, NSUInteger len)) {
+    if (!gzData || gzData.length < 2 || gzData.length > kPrewarmManifestMaxCompressed || gzData.length > UINT32_MAX) return -1;
+    const uint8_t *raw = gzData.bytes;
+    if (raw[0] != 0x1f || raw[1] != 0x8b) return -1;
     z_stream zs;
     memset(&zs, 0, sizeof(zs));
-    if (inflateInit2_(&zs, 15 + 32, ZLIB_VERSION, (int)sizeof(z_stream)) != Z_OK) return nil;
+    if (inflateInit2_(&zs, 15 + 32, ZLIB_VERSION, (int)sizeof(z_stream)) != Z_OK) return -1;
     zs.next_in = (Bytef *)raw;
-    zs.avail_in = (uInt)data.length;
-    NSUInteger cap = data.length < (1u << 22) ? data.length * 4 : (1u << 24);
-    NSMutableData *out = [NSMutableData dataWithCapacity:MIN(maxBytes, cap)];
+    zs.avail_in = (uInt)gzData.length;
     uint8_t chunk[65536];
+    NSMutableData *lineBuf = [NSMutableData dataWithCapacity:1200];
+    NSUInteger totalInflated = 0;
+    NSInteger pipelines = 0;
     BOOL ok = NO;
     for (;;) {
         zs.next_out = chunk;
@@ -558,70 +711,56 @@ static NSData *prewarm_gunzip(NSData *data, NSUInteger maxBytes) {
         int rc = inflate(&zs, Z_NO_FLUSH);
         NSUInteger have = sizeof(chunk) - zs.avail_out;
         if (have > 0) {
-            if (out.length + have > maxBytes) break;
-            [out appendBytes:chunk length:have];
+            if (totalInflated + have > kPrewarmManifestMaxInflated) break;
+            totalInflated += have;
+            NSUInteger pos = 0;
+            BOOL chunkOk = YES;
+            while (pos < have) {
+                NSUInteger nl = pos;
+                while (nl < have && chunk[nl] != '\n') nl++;
+                if (nl < have) {
+                    if (lineBuf.length == 0) {
+                        if (!prewarm_manifest_validate_line(chunk, pos, nl, &pipelines)) { chunkOk = NO; break; }
+                        if (onRow && nl > pos && chunk[pos] != '#') onRow(chunk + pos, nl - pos);
+                    } else {
+                        [lineBuf appendBytes:chunk + pos length:nl - pos];
+                        const uint8_t *lb = lineBuf.bytes;
+                        NSUInteger llen = lineBuf.length;
+                        BOOL valid = prewarm_manifest_validate_line(lb, 0, llen, &pipelines);
+                        if (valid && onRow && llen > 0 && lb[0] != '#') onRow(lb, llen);
+                        lineBuf.length = 0;
+                        if (!valid) { chunkOk = NO; break; }
+                    }
+                    pos = nl + 1;
+                } else {
+                    [lineBuf appendBytes:chunk + pos length:have - pos];
+                    pos = have;
+                }
+            }
+            if (!chunkOk) break;
         }
         if (rc == Z_STREAM_END) {
-            if (zs.avail_in == 0) { ok = YES; break; }
+            if (zs.avail_in == 0) {
+                if (lineBuf.length > 0) {
+                    const uint8_t *lb = lineBuf.bytes;
+                    NSUInteger llen = lineBuf.length;
+                    if (!prewarm_manifest_validate_line(lb, 0, llen, &pipelines)) break;
+                    if (onRow && llen > 0 && lb[0] != '#') onRow(lb, llen);
+                }
+                ok = YES;
+                break;
+            }
             if (zs.avail_in < 2 || zs.next_in[0] != 0x1f || zs.next_in[1] != 0x8b || inflateReset(&zs) != Z_OK) break;
             continue;
         }
         if (rc != Z_OK) break;
     }
     inflateEnd(&zs);
-    return ok ? out : nil;
+    return ok ? pipelines : -1;
 }
 
 static NSInteger prewarm_manifest_validate(NSData *gzData) {
-    if (gzData.length < 1 || gzData.length > kPrewarmManifestMaxCompressed) return -1;
-    NSData *raw = prewarm_gunzip(gzData, kPrewarmManifestMaxInflated);
-    if (!raw) return -1;
-    const uint8_t *s = raw.bytes;
-    NSUInteger total = raw.length, pos = 0;
-    NSInteger pipelines = 0;
-    while (pos < total) {
-        NSUInteger end = pos;
-        while (end < total && s[end] != '\n') end++;
-        NSUInteger len = end - pos;
-        if (len > 0) {
-            uint8_t b0 = s[pos];
-            if (b0 == '#') {
-                if (![[NSString alloc] initWithBytes:s + pos length:len encoding:NSUTF8StringEncoding]) return -1;
-            } else {
-                if (len < 3 || s[pos + 1] != '\t') return -1;
-                switch (b0) {
-                case 'R':
-                    if (!is_hex_run_bytes(s, pos + 2, end)) return -1;
-                    pipelines++;
-                    break;
-                case 'C':
-                    if (!is_lib_bytes(s, pos + 2, end, NO)) return -1;
-                    pipelines++;
-                    break;
-                case 'M': {
-                    NSUInteger tab = pos + 2;
-                    while (tab < end && s[tab] != '\t') tab++;
-                    if (tab >= end) return -1;
-                    BOOL validTask = (tab == pos + 3 && s[pos + 2] == '-') || is_lib_bytes(s, pos + 2, tab, NO);
-                    if (!validTask || !is_hex_run_bytes(s, tab + 1, end)) return -1;
-                    pipelines++;
-                    break;
-                }
-                case 'S':
-                    if (len < 5 || s[end - 2] != '\t' || s[end - 1] < '0' || s[end - 1] > '7' ||
-                        !is_lib_bytes(s, pos + 2, end - 2, YES)) return -1;
-                    break;
-                case 'G':
-                    if (len != 35 || s[pos + 18] != '\t' || !is_key16_bytes(s, end, pos + 2) || !is_key16_bytes(s, end, pos + 19)) return -1;
-                    break;
-                default:
-                    return -1;
-                }
-            }
-        }
-        pos = end < total ? end + 1 : total;
-    }
-    return pipelines;
+    return prewarm_manifest_scan_validated(gzData, nil);
 }
 
 static NSURLSession *prewarm_manifest_session(void) {
@@ -1002,9 +1141,9 @@ static UIMenu *touch_controls_menu(void) {
     }];
     swap.state = swapOn ? UIMenuElementStateOn : UIMenuElementStateOff;
 
-    NSArray<NSString *> *ctrlTitles = @[@"Left stick", @"D-pad", @"Right stick"];
+    NSArray<NSString *> *ctrlTitles = @[@"Left stick", @"D-pad", @"Right stick", @"L3 / R3"];
     NSMutableArray<UIMenuElement *> *toggles = [NSMutableArray arrayWithObject:swap];
-    for (int cid = 0; cid < 3; cid++) {
+    for (int cid = 0; cid < 4; cid++) {
         bool shown = dm_pad_control_shown(cid);
         UIAction *a = [UIAction actionWithTitle:ctrlTitles[cid] image:nil identifier:nil handler:^(UIAction *act) {
             dm_pad_control_set(cid, !shown);
@@ -1061,17 +1200,15 @@ static UIMenuElement *game_menu_range(DmLauncherModel *m, DmSetting *s) {
 }
 
 static NSArray<UIMenuElement *> *game_menu_items(void) {
-    NSArray<NSString *> *names = @[@"2D", @"3D", game_menu_text(2, @"Tap")];
-    NSMutableArray<UIAction *> *layouts = [NSMutableArray array];
-    int curLayout = dm_pad_layout();
-    for (int l = 0; l < 3; l++) {
-        if (!dm_pad_layout_offered(l)) continue;
-        UIAction *a = [UIAction actionWithTitle:names[l] image:nil identifier:nil handler:^(UIAction *act) { dm_pad_layout_set(l); }];
-        a.state = (curLayout == l) ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [layouts addObject:a];
+    NSMutableArray<UIMenuElement *> *controls = [NSMutableArray array];
+    if (dm_pad_tap_offered()) {
+        bool tapOn = dm_pad_tap();
+        UIAction *tap = [UIAction actionWithTitle:game_menu_text(2, @"Tap") image:nil identifier:nil handler:^(UIAction *act) {
+            dm_pad_tap_set(!tapOn);
+        }];
+        tap.state = tapOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [controls addObject:tap];
     }
-    UIMenu *layoutMenu = [UIMenu menuWithTitle:game_menu_text(1, @"Controller layout") image:nil identifier:nil options:UIMenuOptionsSingleSelection children:layouts];
-    NSMutableArray<UIMenuElement *> *controls = [NSMutableArray arrayWithObject:layoutMenu];
     if (dm_pad_custom_offered()) [controls addObject:touch_controls_menu()];
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
     BOOL placed = NO;
@@ -1092,7 +1229,7 @@ static NSArray<UIMenuElement *> *game_menu_items(void) {
             if (rows.count) [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:rows]];
         }
     }
-    if (!placed) [items insertObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:controls] atIndex:0];
+    if (!placed && controls.count) [items insertObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:controls] atIndex:0];
     if (prewarm_upload_available()) {
         BOOL enabled = prewarm_upload_enabled();
         UIAction *upload = [UIAction actionWithTitle:kPrewarmUploadLabel image:nil identifier:nil handler:^(UIAction *act) {
@@ -1107,6 +1244,16 @@ static NSArray<UIMenuElement *> *game_menu_items(void) {
                                     identifier:nil
                                        handler:^(UIAction *act) { front_screenshot_take(); }];
     [items insertObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[shot]] atIndex:0];
+    int achTotal = dm_ach_count();
+    if (achTotal > 0) {
+        int achDone = dm_ach_unlocked_count();
+        UIAction *achAct = [UIAction actionWithTitle:@"Achievements"
+                                               image:[UIImage systemImageNamed:@"trophy.fill"]
+                                          identifier:nil
+                                             handler:^(UIAction *act) { (void)act; dm_achievements_show(); }];
+        achAct.subtitle = [NSString stringWithFormat:@"%d / %d unlocked", achDone, achTotal];
+        [items insertObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[achAct]] atIndex:0];
+    }
     return items;
 }
 

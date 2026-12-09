@@ -40,9 +40,17 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
             return _orig_kill(pid, sig)
         os.kill = _win_kill
 
-    # POSIX os.pread / os.pwrite (dmsh_build.py reads shader package slices from an open fd across threads)
+    # POSIX os.pread / os.pwrite (dmsh_build.py & romfs.py read slices from an open fd across threads).
+    # Use Win32 ReadFile with OVERLAPPED offset (1 syscall, kernel-synchronized, no Python lock or 3x lseek).
     if os.name == 'nt' and not hasattr(os, 'pread'):
-        import threading as _threading
+        import msvcrt as _msvcrt, threading as _threading
+        _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        class _OVERLAPPED(ctypes.Structure):
+            _fields_ = [('Internal', ctypes.c_size_t), ('InternalHigh', ctypes.c_size_t),
+                        ('Offset', ctypes.c_uint32), ('OffsetHigh', ctypes.c_uint32), ('hEvent', ctypes.c_void_p)]
+        _ReadFile = _k32.ReadFile
+        _ReadFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(_OVERLAPPED)]
+        _ReadFile.restype = ctypes.c_int
         _pread_guard = _threading.Lock()
         _pread_locks = {}
         def _fd_lock(fd):
@@ -53,18 +61,38 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
                     _pread_locks[fd] = lk
                 return lk
         def _win_pread(fd, count, offset):
-            with _fd_lock(fd):
-                old = os.lseek(fd, 0, os.SEEK_CUR)
-                try:
-                    os.lseek(fd, offset, os.SEEK_SET)
-                    chunks, left = [], count
-                    while left > 0:
-                        b = os.read(fd, left)
-                        if not b: break
-                        chunks.append(b); left -= len(b)
-                    return b''.join(chunks)
-                finally:
-                    os.lseek(fd, old, os.SEEK_SET)
+            if count <= 0: return b''
+            h = _msvcrt.get_osfhandle(fd)
+            buf = (ctypes.c_char * count)()
+            got = 0
+            ov = _OVERLAPPED()
+            nread = ctypes.c_uint32()
+            while got < count:
+                pos = offset + got
+                ov.Offset = pos & 0xFFFFFFFF
+                ov.OffsetHigh = (pos >> 32) & 0xFFFFFFFF
+                ov.hEvent = None
+                chunk = min(count - got, 0x7FFFFFFF)
+                ok = _ReadFile(h, ctypes.byref(buf, got), chunk, ctypes.byref(nread), ctypes.byref(ov))
+                if not ok:
+                    err = ctypes.get_last_error()
+                    if err == 38: break   # ERROR_HANDLE_EOF
+                    # Fallback to lseek+read on unexpected error
+                    with _fd_lock(fd):
+                        old = os.lseek(fd, 0, os.SEEK_CUR)
+                        try:
+                            os.lseek(fd, offset, os.SEEK_SET)
+                            chunks, left = [], count
+                            while left > 0:
+                                b = os.read(fd, left)
+                                if not b: break
+                                chunks.append(b); left -= len(b)
+                            return b''.join(chunks)
+                        finally:
+                            os.lseek(fd, old, os.SEEK_SET)
+                if nread.value == 0: break
+                got += nread.value
+            return buf.raw[:got]
         def _win_pwrite(fd, data, offset):
             with _fd_lock(fd):
                 old = os.lseek(fd, 0, os.SEEK_CUR)
@@ -110,7 +138,7 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
                         if os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(src): os.remove(src); return None
                     except OSError: pass
                     raise
-                _time.sleep(0.05 * (i + 1))
+                _time.sleep(min(0.1, 0.005 * (1 << min(i, 5))))
     os.replace = _win_replace
 
     class _NoLib:
@@ -154,23 +182,62 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
             if hasattr(moved, '_obj'): moved._obj.value = n
             else: moved.value = n
 
+        _bc = None
+        _bc_tls = None
+
+        @classmethod
+        def _get_bcrypt(cls):
+            if cls._bc is None:
+                import threading as _th
+                bc = ctypes.WinDLL('bcrypt')
+                vp, ul, wp = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p
+                bc.BCryptOpenAlgorithmProvider.argtypes = [ctypes.POINTER(vp), wp, wp, ul]
+                bc.BCryptOpenAlgorithmProvider.restype = ctypes.c_long
+                bc.BCryptSetProperty.argtypes = [vp, wp, ctypes.c_void_p, ul, ul]
+                bc.BCryptSetProperty.restype = ctypes.c_long
+                bc.BCryptGenerateSymmetricKey.argtypes = [vp, ctypes.POINTER(vp), ctypes.c_void_p, ul, ctypes.c_char_p, ul, ul]
+                bc.BCryptGenerateSymmetricKey.restype = ctypes.c_long
+                bc.BCryptDecrypt.argtypes = [vp, ctypes.c_char_p, ul, vp, ctypes.c_void_p, ul, ctypes.c_void_p, ul, ctypes.POINTER(ul), ul]
+                bc.BCryptDecrypt.restype = ctypes.c_long
+                bc.BCryptEncrypt.argtypes = [vp, ctypes.c_char_p, ul, vp, ctypes.c_void_p, ul, ctypes.c_void_p, ul, ctypes.POINTER(ul), ul]
+                bc.BCryptEncrypt.restype = ctypes.c_long
+                bc.BCryptDestroyKey.argtypes = [vp]
+                bc.BCryptDestroyKey.restype = ctypes.c_long
+                cls._bc = bc
+                cls._bc_tls = _th.local()
+            return cls._bc, cls._bc_tls
+
         def _bcrypt(self, op, options, k, iv, src, out, outlen, moved):
             from ctypes import byref, c_void_p, c_ulong, create_string_buffer, create_unicode_buffer
-            bc = ctypes.WinDLL('bcrypt'); h = c_void_p(); hk = c_void_p(); res = c_ulong()
-            if bc.BCryptOpenAlgorithmProvider(byref(h), ctypes.c_wchar_p('AES'), None, 0): return -4300
-            try:
+            bc, tls = self._get_bcrypt()
+            algs = getattr(tls, 'algs', None)
+            if algs is None:
+                algs = tls.algs = {}
+                tls.keys = {}
+            h = algs.get(options)
+            if h is None:
+                h = c_void_p()
+                if bc.BCryptOpenAlgorithmProvider(byref(h), 'AES', None, 0): return -4300
                 mode_name = 'ChainingModeECB' if options == 2 else 'ChainingModeCBC'
                 mode = create_unicode_buffer(mode_name)
-                if bc.BCryptSetProperty(h, ctypes.c_wchar_p('ChainingMode'), mode, ctypes.sizeof(mode), 0): return -4300
+                if bc.BCryptSetProperty(h, 'ChainingMode', mode, ctypes.sizeof(mode), 0): return -4300
+                algs[options] = h
+            kkey = (options, k)
+            hk = tls.keys.get(kkey)
+            if hk is None:
+                if len(tls.keys) >= 32:
+                    old_k, old_hk = next(iter(tls.keys.items()))
+                    bc.BCryptDestroyKey(old_hk)
+                    del tls.keys[old_k]
+                hk = c_void_p()
                 if bc.BCryptGenerateSymmetricKey(h, byref(hk), None, 0, k, len(k), 0): return -4300
-                iv_buf, iv_len = (None, 0) if options == 2 else (create_string_buffer(bytes(iv)[:16] if iv is not None else b'\0' * 16, 16), 16)
-                fn = bc.BCryptDecrypt if op == 1 else bc.BCryptEncrypt
-                if fn(hk, src, len(src), None, iv_buf, iv_len, out, outlen, byref(res), 0): return -4300
-                self._set_moved(moved, res.value)
-                return 0
-            finally:
-                if hk: bc.BCryptDestroyKey(hk)
-                bc.BCryptCloseAlgorithmProvider(h, 0)
+                tls.keys[kkey] = hk
+            res = c_ulong()
+            iv_buf, iv_len = (None, 0) if options == 2 else (create_string_buffer(bytes(iv)[:16] if iv is not None else b'\0' * 16, 16), 16)
+            fn = bc.BCryptDecrypt if op == 1 else bc.BCryptEncrypt
+            if fn(hk, src, len(src), None, iv_buf, iv_len, out, outlen, byref(res), 0): return -4300
+            self._set_moved(moved, res.value)
+            return 0
 
         def _openssl(self, op, options, k, iv, src, out, outlen, moved):
             lib = self._load_libcrypto()
@@ -238,18 +305,36 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
     ctypes.CDLL = _cdll
 
     _XC = {}
-    def _xcrun_direct(rest):
-        """xcrun -sdk <sdk> metal / metallib ... straight to the Windows Metal tool, without a Python per call (a shader build makes thousands of them: about 0.1 s each).
-        None for anything else, which goes through win/xcrun.py"""
-        if len(rest) < 3 or rest[0] not in ('-sdk', '--sdk') or rest[2] not in ('metal', 'metallib'): return None
+    def _xc_mods():
         if 'mod' not in _XC:
-            sys.path.insert(0, str(_WIN)); import xcrun as _x, toolchain as _t; _XC['mod'] = (_x, _t)
-        x, t = _XC['mod']; sdk, tool = rest[1], rest[2]
-        key = (sdk, tool)
-        if key not in _XC: _XC[key] = t.metal_tool(sdk, tool)
+            if str(_WIN) not in sys.path: sys.path.insert(0, str(_WIN))
+            import xcrun as _x, toolchain as _t
+            _XC['mod'] = (_x, _t)
+        return _XC['mod']
+
+    def _xcrun_direct(rest):
+        """xcrun [-sdk <sdk>] <tool> ... straight to the Windows tool, without a Python per call (a shader build makes thousands of them: about 0.1 s each).
+        None for anything else (e.g. -f / --show-sdk-*), which _run_fast or win/xcrun.py handles."""
+        sdk = 'macosx'
+        i = 0
+        n = len(rest)
+        while i < n and rest[i].startswith('-'):
+            if rest[i] in ('-sdk', '--sdk') and i + 1 < n:
+                sdk = rest[i + 1]; i += 2
+            elif rest[i] in ('-r', '--run'):
+                i += 1
+            else:
+                return None
+        if i >= n: return None
+        tool, tail = rest[i], rest[i + 1:]
+        x, t = _xc_mods()
+        key = ('tool', sdk, tool)
+        if key not in _XC: _XC[key] = x.find(sdk, tool)
         exe = _XC[key]
         if not exe: return None
-        return t.cmd(exe) + (x.metal_args(sdk, rest[3:]) if tool == 'metal' else rest[3:])
+        if tool == 'metal': tail = x.metal_args(sdk, tail)
+        elif tool == 'clang': tail = x.clang_args(tail)
+        return t.cmd(exe) + tail
 
     def _map(args):
         if isinstance(args, (str, bytes)) or not args: return args
@@ -302,13 +387,43 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
     # is the MSL and the JSON beside them. An empty file is written in place of each, with no process at all (starting one costs about 0.35 s here, as much as the compile),
     # which halves the shader stage. NXW_MAC_METAL=1 compiles them for real
     _run = subprocess.run
+    def _completed(args, rc, out_str, k):
+        is_txt = bool(k.get('text') or k.get('universal_newlines') or k.get('encoding'))
+        out = out_str if is_txt else out_str.encode('utf-8')
+        err = '' if is_txt else b''
+        return subprocess.CompletedProcess(args, rc, out, err)
+
     def _run_fast(args, *a, **k):
-        if (not os.environ.get('NXW_MAC_METAL') and isinstance(args, (list, tuple)) and len(args) > 4 and isinstance(args[0], str)
-                and args[0].replace('\\', '/').rsplit('/', 1)[-1].lower() in ('xcrun', 'xcrun.exe') and args[1] in ('-sdk', '--sdk') and str(args[2]).startswith('macosx')
-                and args[3] in ('metal', 'metallib') and '-o' in args):
-            out = os.fspath(args[list(args).index('-o') + 1])
-            with _open(out, 'wb'): pass
-            return subprocess.CompletedProcess(args, 0, b'' if not k.get('text') else '', b'' if not k.get('text') else '')
+        if isinstance(args, (list, tuple)) and args and isinstance(args[0], str):
+            base = args[0].replace('\\', '/').rsplit('/', 1)[-1].lower()
+            # In-process `which <tool>` (avoids spawning a full Python interpreter)
+            if base == 'which' and len(args) == 2 and (k.get('capture_output') or k.get('stdout') == subprocess.PIPE):
+                p = shutil.which(os.fspath(args[1]))
+                return _completed(args, 0 if p else 1, (p or '') + '\n', k)
+            if base in ('xcrun', 'xcrun.exe'):
+                rest = [os.fspath(x) for x in args[1:]]
+                # Fast-path macosx metal/metallib stub when NXW_MAC_METAL is not set
+                if (not os.environ.get('NXW_MAC_METAL') and len(rest) > 3 and rest[0] in ('-sdk', '--sdk')
+                        and rest[1].startswith('macosx') and rest[2] in ('metal', 'metallib') and '-o' in rest):
+                    out = rest[rest.index('-o') + 1]
+                    with _open(out, 'wb'): pass
+                    return _completed(args, 0, '', k)
+                # Fast-path in-process `xcrun [-sdk X] -f <tool>` and `--show-sdk-*`
+                if k.get('capture_output') or k.get('stdout') == subprocess.PIPE:
+                    sdk, i = 'macosx', 0
+                    while i < len(rest) and rest[i] in ('-sdk', '--sdk') and i + 1 < len(rest):
+                        sdk = rest[i + 1]; i += 2
+                    rem = rest[i:]
+                    if len(rem) == 2 and rem[0] in ('-f', '--find'):
+                        x, _ = _xc_mods()
+                        t = x.find(sdk, rem[1])
+                        return _completed(args, 0 if t else 1, (str(t) if t else '') + '\n', k)
+                    if len(rem) == 1 and rem[0] in ('--show-sdk-version', '--show-sdk-build-version', '--show-sdk-path'):
+                        x, _ = _xc_mods()
+                        try: val = x.sdk_info(sdk, rem[0])
+                        except SystemExit: val = None
+                        if val is not None:
+                            return _completed(args, 0, val + '\n', k)
         return _run(args, *a, **k)
     subprocess.run = _run_fast
 

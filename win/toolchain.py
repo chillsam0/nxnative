@@ -19,9 +19,24 @@ IOS_DEPLOYMENT = '26.0'
 METAL_MACOS_TARGET = '15.0'   # the Mac shader libraries only feed the Mac-side reflection checks; Xcode's default would be the SDK version
 
 
+_CFG_CACHE = (None, None, None, {})
+_TOOL_CACHE = {}
+_SDK_CACHE = {}
+_VULKAN_CACHE = None
+
+
 def _cfg():
-    try: return json.loads(CONFIG.read_text(encoding='utf-8'))
-    except FileNotFoundError: return {}
+    global _CFG_CACHE
+    try:
+        st = CONFIG.stat()
+        key = (str(CONFIG), st.st_mtime_ns, st.st_size)
+        if _CFG_CACHE[:3] == key: return _CFG_CACHE[3]
+        data = json.loads(CONFIG.read_text(encoding='utf-8'))
+        _CFG_CACHE = (*key, data)
+        return data
+    except FileNotFoundError:
+        _CFG_CACHE = (str(CONFIG), None, None, {})
+        return {}
     except ValueError as e: sys.exit(f'[RED] {CONFIG}: {e}')
 
 
@@ -56,10 +71,16 @@ def _first(paths):
 
 def metal_tools_root():
     """The Metal Developer Tools for Windows install folder (holds ios/ and macos/ toolchains)"""
-    cands = [setting('metal_tools')]
+    cfg = setting('metal_tools')
+    if cfg and Path(cfg).exists(): return Path(cfg)
+    key = ('metal_root', cfg or '')
+    if key in _TOOL_CACHE: return _TOOL_CACHE[key]
+    cands = []
     for base in (os.environ.get('ProgramFiles', r'C:\Program Files'), os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')):
         cands += sorted(glob.glob(os.path.join(base, 'Metal Developer Tools*')), reverse=True)
-    return _first(cands)
+    res = _first(cands)
+    if res is not None: _TOOL_CACHE[key] = res
+    return res
 
 
 def metal_tool(sdk, name):
@@ -67,26 +88,47 @@ def metal_tool(sdk, name):
     root = metal_tools_root()
     if not root: return None
     sub = 'ios' if sdk.startswith('iphone') else 'macos'
+    ck = ('metal_tool', str(root), sub, name)
+    cached = _TOOL_CACHE.get(ck)
+    if cached is not None and cached.exists(): return cached
     # 4.x shipped one toolchain per OS (ios/, macos/); 5.x and 6.x ship one for every target in metal/<ver>/bin/
     # with 42 KB dispatcher shims in bin/ that drop quotes around arguments containing spaces when forwarding them.
     # Prefer the inner toolchain binary directly: it handles paths with spaces and avoids an extra process per compile.
     def ver_key(p):
         return [(0, int(x)) if x.isdigit() else (1, x.lower()) for x in Path(p).parts]
-    for pat in (f'{sub}/metal/*/bin/{name}.exe', f'{sub}/bin/{name}.exe', f'{sub}/**/bin/{name}.exe',
-                f'**/{sub}/**/{name}.exe', f'metal/*/bin/{name}.exe', f'bin/{name}.exe'):
-        hits = sorted(glob.glob(str(root / pat), recursive=True), key=ver_key, reverse=True)
-        if hits: return Path(hits[0])
+    has_sub = (root / sub).is_dir()
+    pats = []
+    if has_sub:
+        pats += [f'{sub}/metal/*/bin/{name}.exe', f'{sub}/bin/{name}.exe']
+    pats += [f'metal/*/bin/{name}.exe', f'bin/{name}.exe']
+    if has_sub:
+        pats.append(f'{sub}/**/bin/{name}.exe')
+    pats.append(f'**/{sub}/**/{name}.exe')
+    for pat in pats:
+        hits = sorted(glob.glob(str(root / pat), recursive='**' in pat), key=ver_key, reverse=True)
+        if hits:
+            res = Path(hits[0])
+            _TOOL_CACHE[ck] = res
+            return res
     return None
 
 
 def llvm_bin():
-    cands = [setting('llvm')]
+    cfg = setting('llvm')
+    ck = ('llvm_bin', cfg or '')
+    if ck in _TOOL_CACHE: return _TOOL_CACHE[ck]
+    cands = [cfg]
     for base in (os.environ.get('ProgramFiles', r'C:\Program Files'),):
         cands.append(os.path.join(base, 'LLVM'))
     root = _first(cands)
-    if root and (root / 'bin').is_dir(): return root / 'bin'
+    if root and (root / 'bin').is_dir():
+        res = root / 'bin'
+        _TOOL_CACHE[ck] = res
+        return res
     c = shutil.which('clang')
-    return Path(c).parent if c else None
+    res = Path(c).parent if c else None
+    if res is not None: _TOOL_CACHE[ck] = res
+    return res
 
 
 def llvm_tool(name):
@@ -98,24 +140,44 @@ def llvm_tool(name):
 
 def ios_sdk():
     """The iPhoneOS SDK folder (iPhoneOS<ver>.sdk, from Xcode.xip via win/sdk/extract_xip.py)"""
-    cands = [setting('ios_sdk')]
-    cands += sorted(glob.glob(str(WIN / 'sdk' / 'out' / '**' / 'iPhoneOS*.sdk'), recursive=True), reverse=True)
-    return _first(cands)
+    cfg = setting('ios_sdk')
+    if cfg and Path(cfg).exists(): return Path(cfg)
+    ck = ('ios_sdk', cfg or '')
+    cached = _TOOL_CACHE.get(ck)
+    if cached is not None and cached.exists(): return cached
+    out_dir = WIN / 'sdk' / 'out'
+    # Check shallow depth first to avoid traversing thousands of directories inside iPhoneOS.sdk/
+    hits = sorted(glob.glob(str(out_dir / 'iPhoneOS*.sdk')), reverse=True)
+    if not hits:
+        hits = sorted(glob.glob(str(out_dir / '*' / 'iPhoneOS*.sdk')), reverse=True)
+    if not hits:
+        hits = sorted(glob.glob(str(out_dir / '**' / 'iPhoneOS*.sdk'), recursive=True), reverse=True)
+    res = _first(hits)
+    if res is not None: _TOOL_CACHE[ck] = res
+    return res
 
 
 def sdk_settings(sdk):
     """(version, build version) of an SDK folder, from SDKSettings.json / SDKSettings.plist and System/Library/CoreServices/SystemVersion.plist"""
+    sdk = Path(sdk)
+    js = sdk / 'SDKSettings.json'
+    sv = sdk / 'System/Library/CoreServices/SystemVersion.plist'
+    try: jmt = js.stat().st_mtime_ns
+    except OSError: jmt = None
+    try: smt = sv.stat().st_mtime_ns
+    except OSError: smt = None
+    ck = (str(sdk), jmt, smt)
+    if ck in _SDK_CACHE: return _SDK_CACHE[ck]
     ver = build = ''
-    js = Path(sdk) / 'SDKSettings.json'
-    if js.exists():
+    if jmt is not None:
         try: ver = json.loads(js.read_text(encoding='utf-8')).get('Version', '')
         except ValueError: pass
-    pl = Path(sdk) / 'SDKSettings.plist'
+    pl = sdk / 'SDKSettings.plist'
     if not ver and pl.exists():
         with open(pl, 'rb') as f: ver = plistlib.load(f).get('Version', '')
-    sv = Path(sdk) / 'System/Library/CoreServices/SystemVersion.plist'
-    if sv.exists():
+    if smt is not None:
         with open(sv, 'rb') as f: build = plistlib.load(f).get('ProductBuildVersion', '')
+    _SDK_CACHE[ck] = (ver, build)
     return ver, build
 
 
@@ -142,11 +204,14 @@ def nx_extract_exe():
 
 
 def _vulkan_bins():
+    global _VULKAN_CACHE
+    if _VULKAN_CACHE is not None: return _VULKAN_CACHE
     cands = []
     if os.environ.get('VULKAN_SDK'): cands.append(Path(os.environ['VULKAN_SDK']) / 'Bin')
     if WINDOWS:
         cands += [Path(p) for p in sorted(glob.glob(r'C:\VulkanSDK\*\Bin'), reverse=True)]
-    return [d for d in cands if d.is_dir()]
+    _VULKAN_CACHE = [d for d in cands if d.is_dir()]
+    return _VULKAN_CACHE
 
 
 def tool_on_path(name):

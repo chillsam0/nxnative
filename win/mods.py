@@ -92,9 +92,24 @@ def module_images(exe_dir, names):
     return out
 
 
+def _module_headers(exe_dir, names):
+    """Read only the 0x50-byte NSO header for each module to map build ID -> (name, path) without decompressing."""
+    out = {}
+    for n in names:
+        p = Path(exe_dir) / n
+        if p.is_file():
+            with open(p, 'rb') as f:
+                hdr = f.read(0x50)
+            if len(hdr) >= 0x50 and hdr[:4] == b'NSO0':
+                out[hdr[0x40:0x50].hex()[:32]] = (n, p)
+    return out
+
+
 def cuts_for(patch_files, exe_dir, names, registered=None, log=print):
     """{build ID: [[offset, original hex, new hex, reason]]} for the modules in exe_dir; registered: {build ID: profile cuts} to keep clear of"""
-    mods = module_images(exe_dir, names)
+    import bisect, nso2elf
+    headers = _module_headers(exe_dir, names)
+    loaded = {}   # bid -> (name, img, text_end) lazily decompressed only for matched modules
     out = {}
     for pf in patch_files:
         try:
@@ -102,21 +117,29 @@ def cuts_for(patch_files, exe_dir, names, registered=None, log=print):
             else: groups = [(re.sub(r'[^0-9a-f]', '', pf.stem.lower()), parse_ips(pf.read_bytes()))]
         except ValueError as e: log(f'[RED] mod {pf}: {e}; skipped'); continue
         for bid, recs in groups:
-            hit = next((k for k in mods if bid and (bid.startswith(k) or k.startswith(bid[:32]))), None)
+            hit = next((k for k in headers if bid and (bid.startswith(k) or k.startswith(bid[:32]))), None)
             if not hit:
-                log(f'mod {pf.parent.parent.name}/{pf.name}: for build {bid[:16] or "?"}, which is not a module of this game version ({", ".join(m[0] + " " + k[:16] for k, m in mods.items())}); skipped')
+                log(f'mod {pf.parent.parent.name}/{pf.name}: for build {bid[:16] or "?"}, which is not a module of this game version ({", ".join(m[0] + " " + k[:16] for k, m in headers.items())}); skipped')
                 continue
-            name, img, text_end = mods[hit]
-            taken = [(o, o + len(bytes.fromhex(ob))) for o, ob, nb, why in (registered or {}).get(hit, [])]
+            if hit not in loaded:
+                mname, mp = headers[hit]
+                img, segs, _, _ = nso2elf.load(str(mp))
+                loaded[hit] = (mname, img, segs[0][0] + segs[0][1])
+            name, img, text_end = loaded[hit]
+            taken = sorted((o, o + len(bytes.fromhex(ob))) for o, ob, nb, why in (registered or {}).get(hit, []))
+            starts = [a for a, _ in taken]
             n = 0
             for off, val in recs:
                 o = off - NSO_HEADER
-                if o < 0 or o + len(val) > len(img): log(f'[RED] mod {pf.name}: patch at {off:#x} is outside {name}; skipped'); continue
-                if any(o < b and a < o + len(val) for a, b in taken): log(f'mod {pf.name}: patch at {name}+{o:#x} overlaps a cut the game profile makes; the profile\'s fix is kept'); continue
-                old = bytes(img[o:o + len(val)])
+                end = o + len(val)
+                if o < 0 or end > len(img): log(f'[RED] mod {pf.name}: patch at {off:#x} is outside {name}; skipped'); continue
+                idx = bisect.bisect_right(starts, o)
+                overlap = (idx > 0 and taken[idx - 1][1] > o) or (idx < len(taken) and taken[idx][0] < end)
+                if overlap: log(f'mod {pf.name}: patch at {name}+{o:#x} overlaps a cut the game profile makes; the profile\'s fix is kept'); continue
+                old = bytes(img[o:end])
                 if old == val: continue
                 out.setdefault(hit, []).append([o, old.hex(), val.hex(), f'mod {pf.parent.parent.name}/{pf.name}'])
-                taken.append((o, o + len(val))); n += 1
+                taken.insert(idx, (o, end)); starts.insert(idx, o); n += 1
             log(f'mod {pf.parent.parent.name}/{pf.name}: {n} patch(es) for {name} ({hit[:16]})')
     return out
 
@@ -266,16 +289,14 @@ def overlay_romfs_image(src_img, mod_dirs, dest_img, log=print):
             lower_file_names[fkey] = fb
         cur['files'][fb] = (0, 0, 0, host_p)
 
-    # Stream-copy src_img[0..ioff], append mod files, then write the rebuilt breadth-first index
+    # Copy src_img via kernel-accelerated shutil.copyfile (uses CopyFileEx / ReFS block-clone), truncate to ioff, append mod files & new index
+    import shutil
     part = dest_img.with_name(dest_img.name + '.part')
     dest_img.parent.mkdir(parents=True, exist_ok=True)
-    with open(src_img, 'rb') as fin, open(part, 'wb') as fout:
-        rem = ioff
-        while rem > 0:
-            chunk = fin.read(min(8 << 20, rem))
-            if not chunk: raise OSError(f'unexpected EOF reading {src_img}')
-            fout.write(chunk)
-            rem -= len(chunk)
+    shutil.copyfile(src_img, part)
+    with open(part, 'r+b', buffering=4 << 20) as fout:
+        fout.seek(ioff)
+        fout.truncate(ioff)
         off = ioff
 
         # Flatten tree breadth-first (matching romfs_image.entries / layout)

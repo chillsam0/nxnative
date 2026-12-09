@@ -28,9 +28,8 @@ def glslc_module(exefs):
     """The subsdk that exports glslcCompile"""
     for n in sorted(os.listdir(exefs)):
         if not n.startswith('subsdk'): continue
-        if b'glslcCompile' in Path(exefs, n).read_bytes() or True:
-            m = E.Module(n, str(Path(exefs, n)), 0)
-            if 'glslcCompile' in m.exports: return n
+        m = E.Module(n, str(Path(exefs, n)), 0)
+        if 'glslcCompile' in m.exports: return n
     return None
 
 

@@ -48,13 +48,22 @@ def find(img, text_end, log=print):
             what = 'node area limit' if o == hits[0] else 'length of the node area registered as an occupied region'
             cuts.append((o, w, NODE_NEW[reg], f'AddressRegionManager constructor: {what} {NODE_OLD[w]} → mov {reg},#0x3e00000 (found by win/sdk_auto_cuts.py)'))
     else: log(f'sdk auto cuts: {len(hits)} loads of #0x3fe00000 in {name} (two expected): no node area cut')
-    md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = False
     lo, hi = start, min(text_end, (start + 0x4000) & ~0x3fff if (start + 0x4000) & ~0x3fff > start + size else start + 0x4000)
-    ins = list(md.disasm(img[lo:hi], lo))
+    # Fast raw-word filter for movz wN, #0x40000000 (0x52a80000|N) / orr wN, wzr, #0x40000000 (0x320203e0|N) before invoking Capstone
+    words = memoryview(img)[lo:hi - ((hi - lo) & 3)].cast('I')
+    md = None
     align = []
-    for i, x in enumerate(ins):
+    for idx, w in enumerate(words):
+        if (w & 0xFFFFFFE0) not in (0x52A80000, 0x320203E0): continue
+        if md is None:
+            md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = False
+        addr = lo + idx * 4
+        b_lo = max(lo, addr - 24)
+        ins = list(md.disasm(img[b_lo:addr + 4], b_lo))
+        if not ins or ins[-1].address != addr: continue
+        x = ins[-1]
         if x.mnemonic in ('mov', 'orr') and x.op_str.endswith('#0x40000000') and x.op_str.startswith('w'):
-            back = ins[max(0, i - 6):i]
+            back = ins[:-1]
             if any(b.mnemonic == 'mov' and b.op_str.endswith('#0x2000000') for b in back) and any(b.mnemonic == 'lsr' and b.op_str.endswith('#0x1e') for b in back):
                 align.append(x)
     if len(align) == 1:
