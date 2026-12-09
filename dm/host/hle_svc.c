@@ -974,22 +974,22 @@ static int map_source_busy(uint64_t addr, uint64_t size) {
 // whose light-grid compute shaders read stale counts from the pool and hung the GPU. hle_nvn.c registers each pool's storage at nvnMemoryPoolInitialize and removes it at nvnMemoryPoolFinalize;
 // a range registered twice (two pools over the same storage) stays shared until both are gone
 typedef struct { uint64_t lo, hi, max_hi; uint32_t n; } dshare_t;
-static dshare_t *g_dshare; static int g_ndshare, g_cdshare;
+static dshare_t *g_dshare; static size_t g_ndshare, g_cdshare;
 static int g_dshare_dirty;
 static pthread_mutex_t g_dshare_mu = PTHREAD_MUTEX_INITIALIZER;   // a leaf: taken under g_map_lock by the checks, alone by dm_device_share
-static int dshare_find_pos(uint64_t lo, uint64_t hi) {   // lower_bound in sorted g_dshare by (lo, hi)
-    int l = 0, r = g_ndshare;
+static size_t dshare_find_pos(uint64_t lo, uint64_t hi) {   // lower_bound in sorted g_dshare by (lo, hi)
+    size_t l = 0, r = g_ndshare;
     while (l < r) {
-        int m = (l + r) >> 1;
+        size_t m = l + ((r - l) >> 1);
         if (g_dshare[m].lo < lo || (g_dshare[m].lo == lo && g_dshare[m].hi < hi)) l = m + 1;
         else r = m;
     }
     return l;
 }
 static void dshare_rebuild_prefix(void) {
-    if (!g_dshare || g_ndshare <= 0) { g_dshare_dirty = 0; return; }
+    if (!g_dshare || !g_ndshare) { g_dshare_dirty = 0; return; }
     uint64_t mx = 0;
-    for (int i = 0; i < g_ndshare; i++) {
+    for (size_t i = 0; i < g_ndshare; i++) {
         if (g_dshare[i].hi > mx) mx = g_dshare[i].hi;
         g_dshare[i].max_hi = mx;
     }
@@ -999,12 +999,12 @@ void dm_device_share(const void *p, uint64_t size, int share) {
     uint64_t lo = (uintptr_t)p, hi = lo + size;
     if (!size || hi < lo) return;
     pthread_mutex_lock(&g_dshare_mu);
-    int i = dshare_find_pos(lo, hi);
+    size_t i = dshare_find_pos(lo, hi);
     int hit = i < g_ndshare && g_dshare[i].lo == lo && g_dshare[i].hi == hi;
     if (share) {
         if (!hit) {
-            if (g_ndshare == g_cdshare) { g_cdshare = g_cdshare ? 2 * g_cdshare : 64; if (!(g_dshare = realloc(g_dshare, (size_t)g_cdshare * sizeof *g_dshare))) die("device-shared range table"); } // NOLINT(bugprone-suspicious-realloc-usage): die aborts on allocation failure
-            if (i < g_ndshare) memmove(&g_dshare[i + 1], &g_dshare[i], (size_t)(g_ndshare - i) * sizeof *g_dshare);
+            if (g_ndshare == g_cdshare) { g_cdshare = g_cdshare ? 2 * g_cdshare : 64; if (!(g_dshare = realloc(g_dshare, g_cdshare * sizeof *g_dshare))) die("device-shared range table"); } // NOLINT(bugprone-suspicious-realloc-usage): die aborts on allocation failure
+            if (i < g_ndshare) memmove(&g_dshare[i + 1], &g_dshare[i], (g_ndshare - i) * sizeof *g_dshare);
             g_dshare[i] = (dshare_t){lo, hi, hi, 1};
             g_ndshare++;
             g_dshare_dirty = 1;
@@ -1014,7 +1014,7 @@ void dm_device_share(const void *p, uint64_t size, int share) {
     } else if (hit) {
         if (!--g_dshare[i].n) {
             g_ndshare--;
-            if (i < g_ndshare) memmove(&g_dshare[i], &g_dshare[i + 1], (size_t)(g_ndshare - i) * sizeof *g_dshare);
+            if (i < g_ndshare) memmove(&g_dshare[i], &g_dshare[i + 1], (g_ndshare - i) * sizeof *g_dshare);
             g_dshare_dirty = 1;
         }
     } else {
@@ -1026,13 +1026,13 @@ void dm_device_share(const void *p, uint64_t size, int share) {
 static int device_shared(uint64_t addr, uint64_t size, const char *what) {
     uint64_t lo = 0, hi = 0, end = addr + size;
     pthread_mutex_lock(&g_dshare_mu);
-    if (g_ndshare > 0 && g_dshare) {
+    if (g_ndshare && g_dshare) {
         if (g_dshare_dirty) dshare_rebuild_prefix();
         if (end > g_dshare[0].lo && addr < g_dshare[g_ndshare - 1].max_hi) {
             // Binary search for the first entry with lo >= end; every candidate has index < r
-            int l = 0, r = g_ndshare;
-            while (l < r) { int m = (l + r) >> 1; if (g_dshare[m].lo < end) l = m + 1; else r = m; }
-            for (int i = r - 1; i >= 0 && g_dshare[i].max_hi > addr; i--) {
+            size_t l = 0, r = g_ndshare;
+            while (l < r) { size_t m = l + ((r - l) >> 1); if (g_dshare[m].lo < end) l = m + 1; else r = m; }
+            for (size_t i = r; i-- > 0 && g_dshare[i].max_hi > addr; ) {
                 if (addr < g_dshare[i].hi) { lo = g_dshare[i].lo; hi = g_dshare[i].hi; break; }
             }
         }
